@@ -134,3 +134,76 @@ test "layer3 and layer4 unprivileged gpt image fsck dumpe2fs and live ovmf uefi 
         assert qout.stdout.contains("BLOOT_OVMF_LOOPBACK_OK")
     }
 }
+
+test "layer4 ovmf secure boot rejects unsigned bloot BOOTX64.EFI" {
+    provide { std.sys.Host, std.os.Libc, PosixModes } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l4_sb_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let iso_stage = tmp.join("iso_stage")?
+        std.sys.Fs.make_dir_all(std.path.join(iso_stage, "boot/grub"))?
+        std.sys.write_text(
+            std.path.join(iso_stage, "boot/grub/loopback.cfg"),
+            "menuentry 'Synthetic Linux' { echo 'LOOPBACK_LOADED' }\n",
+        )?
+        let seed_iso = tmp.join("alpine-sim.iso")?
+        let _ = run_checked_cmd("xorriso", [
+            "-as", "mkisofs",
+            "-quiet",
+            "-V", "ALPINE_SIM",
+            "-o", seed_iso.clone(),
+            iso_stage,
+        ])?
+
+        let disk_img = tmp.join("fake-usb-sb.img")?
+        let selftest_cfg = render_ovmf_selftest_grub_cfg("alpine-sim.iso", "/boot/grub/loopback.cfg")
+        let _ = init_usb_image(UsbImageOptions {
+            image_path: disk_img.clone()
+            total_size_mib: 96u64
+            efi_size_mib: 40u64
+            serial_console: true
+            seed_iso_paths: [seed_iso]
+            custom_grub_cfg: .Some(selftest_cfg)
+        })?
+
+        let sb_code = "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd"
+        let sb_vars_src = "/usr/share/OVMF/OVMF_VARS_4M.ms.fd"
+        assert std.sys.Fs.exists(sb_code)?
+        assert std.sys.Fs.exists(sb_vars_src)?
+
+        let sb_vars = tmp.join("ovmf_vars_sb.fd")?
+        let _ = std.sys.Fs.copy_file(sb_vars_src, sb_vars)?
+
+        let sb_cmd = std.sys.command("timeout")
+        std.sys.arg(mut sb_cmd, "10")
+        std.sys.arg(mut sb_cmd, "qemu-system-x86_64")
+        std.sys.arg(mut sb_cmd, "-machine")
+        std.sys.arg(mut sb_cmd, "q35,smm=on")
+        std.sys.arg(mut sb_cmd, "-global")
+        std.sys.arg(mut sb_cmd, "driver=cfi.pflash01,property=secure,value=on")
+        std.sys.arg(mut sb_cmd, "-global")
+        std.sys.arg(mut sb_cmd, "ICH9-LPC.disable_s3=1")
+        std.sys.arg(mut sb_cmd, "-m")
+        std.sys.arg(mut sb_cmd, "512M")
+        std.sys.arg(mut sb_cmd, "-nographic")
+        std.sys.arg(mut sb_cmd, "-serial")
+        std.sys.arg(mut sb_cmd, "stdio")
+        std.sys.arg(mut sb_cmd, "-monitor")
+        std.sys.arg(mut sb_cmd, "none")
+        std.sys.arg(mut sb_cmd, "-no-reboot")
+        std.sys.arg(mut sb_cmd, "-drive")
+        std.sys.arg(mut sb_cmd, "if=pflash,format=raw,readonly=on,file=$sb_code")
+        std.sys.arg(mut sb_cmd, "-drive")
+        std.sys.arg(mut sb_cmd, "if=pflash,format=raw,file=$sb_vars")
+        std.sys.arg(mut sb_cmd, "-drive")
+        std.sys.arg(mut sb_cmd, "if=none,id=usb0,format=raw,file=$disk_img")
+        std.sys.arg(mut sb_cmd, "-device")
+        std.sys.arg(mut sb_cmd, "qemu-xhci")
+        std.sys.arg(mut sb_cmd, "-device")
+        std.sys.arg(mut sb_cmd, "usb-storage,drive=usb0")
+
+        let sb_out = std.sys.Process.run_status(sb_cmd)?
+        assert !sb_out.stdout.contains("BLOOT_OVMF_LOOPBACK_OK")
+        assert !sb_out.stderr.contains("BLOOT_OVMF_LOOPBACK_OK")
+    }
+}

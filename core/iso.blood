@@ -170,12 +170,19 @@ pub fn detect_iso_profile(iso_name: str, paths: Vec<str>, volume_id: str) -> Iso
         }
     }
 
-    // Priority 5: Alpine Linux live ISO
+    // Priority 5: Alpine Linux live ISO (standard -lts and virtual -virt flavors)
     if path_set.contains("/boot/vmlinuz-lts") && path_set.contains("/boot/initramfs-lts") && path_set.contains("/boot/modloop-lts") {
         return IsoBootProfile.AlpineLive {
             kernel: "/boot/vmlinuz-lts"
             initrd: "/boot/initramfs-lts"
             modloop: "/boot/modloop-lts"
+        }
+    }
+    if path_set.contains("/boot/vmlinuz-virt") && path_set.contains("/boot/initramfs-virt") && path_set.contains("/boot/modloop-virt") {
+        return IsoBootProfile.AlpineLive {
+            kernel: "/boot/vmlinuz-virt"
+            initrd: "/boot/initramfs-virt"
+            modloop: "/boot/modloop-virt"
         }
     }
 

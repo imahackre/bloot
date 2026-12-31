@@ -54,7 +54,7 @@ test "iso_profile detects loopback ubuntu popos fedora arch alpine and refuses u
         volume_id: "ARCH_202612"
     }
 
-    // 7. Alpine Linux live
+    // 7. Alpine Linux live (-lts and -virt)
     let p_alp = detect_iso_profile("alpine.iso", [
         "/boot/vmlinuz-lts",
         "/boot/initramfs-lts",
@@ -65,6 +65,27 @@ test "iso_profile detects loopback ubuntu popos fedora arch alpine and refuses u
         initrd: "/boot/initramfs-lts"
         modloop: "/boot/modloop-lts"
     }
+
+    let p_alp_virt = detect_iso_profile("alpine-virt-3.21.10-x86_64.iso", [
+        "/boot/vmlinuz-virt",
+        "/boot/initramfs-virt",
+        "/boot/modloop-virt",
+    ], "alpine-virt 3.21.10 x86_64")?
+    assert p_alp_virt == IsoBootProfile.AlpineLive {
+        kernel: "/boot/vmlinuz-virt"
+        initrd: "/boot/initramfs-virt"
+        modloop: "/boot/modloop-virt"
+    }
+    let serial_cfg = render_grub_cfg([IsoInspection {
+        iso_filename: "alpine-virt-3.21.10-x86_64.iso"
+        volume_id: "alpine-virt"
+        size_bytes: 67_108_864u64
+        sha256: "9b9b"
+        profile: p_alp_virt
+    }], true)
+    assert serial_cfg.contains("set timeout=1")
+    assert serial_cfg.contains("console=ttyS0,115200")
+    assert serial_cfg.contains("modules=loop,squashfs,sd-mod,usb-storage,ext4")
 
     // 8. Unsupported random ISO fails explicitly
     let bad = try detect_iso_profile("mystery.iso", ["/README.txt", "/data/blob.bin"], "MYSTERY")
