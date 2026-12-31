@@ -1,0 +1,571 @@
+namespace bloot_core
+
+@derive(Eq, Show)
+pub enum Stage0Error {
+    UnsafePath { path: str }
+    UnsafeSymlink { path: str, target: str }
+    MissingNativeFd { path: str }
+    ToolFailed { tool: str, code: u8, stderr: str }
+    Io { err: std.sys.IoError }
+    Tar { err: tar.Error }
+    ZstdEncode { err: std.compress.zstd.EncodeError }
+    ZstdDecode { err: std.compress.zstd.Error }
+    Errno { err: std.os.Errno }
+}
+
+pub struct ArchiveEntrySummary {
+    pub path: str
+    pub kind: tar.Kind
+    pub mode: u32
+    pub size: u64
+    pub link: str
+}
+
+priv struct DirModeRecord {
+    path: str
+    mode: u32
+}
+
+priv fn validate_rel_path(p: str) fails { Stage0Error } {
+    if p.is_empty() || p.starts_with("/") || p.contains("\\") {
+        fail Stage0Error.UnsafePath { path: p.clone() }
+    }
+    let parts = p.split("/")
+    for part in parts {
+        if part == ".." || part == "." || part.is_empty() {
+            fail Stage0Error.UnsafePath { path: p.clone() }
+        }
+    }
+}
+
+priv fn validate_symlink_target(link_path: str, target: str) fails { Stage0Error } {
+    if target.is_empty() || target.starts_with("/") || target.contains("\\") {
+        fail Stage0Error.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
+    }
+    let link_parts = link_path.split("/")
+    let depth: i64 = if link_parts.len() > 0 { link_parts.len().to_i64() - 1 } else { 0 }
+    let target_parts = target.split("/")
+    for part in target_parts {
+        if part == ".." {
+            depth -= 1
+            if depth < 0 {
+                fail Stage0Error.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
+            }
+        } else if !part.is_empty() && part != "." {
+            depth += 1
+        }
+    }
+}
+
+priv fn push_encoded(
+    mut enc: std.compress.zstd.Encoder,
+    mut tar_buf: Vec<u8>,
+    mut zst_buf: Vec<u8>,
+    out_fd: std.os.Fd,
+) needs { std.sys.Fs } fails { Stage0Error } {
+    if tar_buf.is_empty() {
+        return
+    }
+    enc.push(tar_buf.view_of(), mut zst_buf)
+    tar_buf.clear()
+    if !zst_buf.is_empty() {
+        std.sys.Fs.write_all(out_fd, zst_buf.view_of()) catch {
+            e => fail Stage0Error.Io { err: e }
+        }
+        zst_buf.clear()
+    }
+}
+
+priv fn pack_walk(
+    root_dir: str,
+    rel_dir: str,
+    mut writer: tar.Writer,
+    mut enc: std.compress.zstd.Encoder,
+    mut tar_buf: Vec<u8>,
+    mut zst_buf: Vec<u8>,
+    out_fd: std.os.Fd,
+    mut summaries: Vec<ArchiveEntrySummary>,
+) needs { std.sys.Fs } fails { Stage0Error } {
+    let abs_dir = if rel_dir.is_empty() { root_dir } else { std.path.join(root_dir, rel_dir) }
+    let entries = std.sys.Fs.list(abs_dir) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+
+    for name in names {
+        let rel_path = if rel_dir.is_empty() { name.clone() } else { std.path.join(rel_dir, name) }
+        let abs_path = std.path.join(root_dir, rel_path)
+        let st = std.sys.Fs.lstat(abs_path) catch {
+            e => fail Stage0Error.Io { err: e }
+        }
+        let mode: u32 = (st.mode & 0o777u16).to_u64().to_u32()
+        match st.kind {
+            std.sys.FileKind.Dir => {
+                let hdr = tar.Header {
+                    path: rel_path.clone()
+                    kind: tar.Kind.Directory
+                    mode: mode
+                }
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                writer.end_entry(mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                push_encoded(mut enc, mut tar_buf, mut zst_buf, out_fd)?
+                summaries.push(ArchiveEntrySummary {
+                    path: rel_path.clone()
+                    kind: tar.Kind.Directory
+                    mode: mode
+                    size: 0
+                    link: ""
+                })
+                pack_walk(root_dir, rel_path, mut writer, mut enc, mut tar_buf, mut zst_buf, out_fd, mut summaries)?
+            }
+            std.sys.FileKind.File => {
+                let hdr = tar.Header {
+                    path: rel_path.clone()
+                    kind: tar.Kind.Regular
+                    size: st.len
+                    mode: mode
+                }
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                push_encoded(mut enc, mut tar_buf, mut zst_buf, out_fd)?
+                let in_fd = std.sys.Fs.open(abs_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+                    e => fail Stage0Error.Io { err: e }
+                }
+                let chunk = std.bytes.Bytes.with_capacity(65536)
+                let read_err: Option<Stage0Error> = .None
+                loop {
+                    chunk.clear()
+                    let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+                        e => {
+                            read_err = .Some(Stage0Error.Io { err: e })
+                            break
+                        }
+                    }
+                    if n == 0 {
+                        break
+                    }
+                    writer.write_data(chunk.view_of(), mut tar_buf) catch {
+                        e => {
+                            read_err = .Some(Stage0Error.Tar { err: e })
+                            break
+                        }
+                    }
+                    push_encoded(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                        e => {
+                            read_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+                close_or_fail(move in_fd, move read_err)?
+                writer.end_entry(mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                push_encoded(mut enc, mut tar_buf, mut zst_buf, out_fd)?
+                summaries.push(ArchiveEntrySummary {
+                    path: rel_path
+                    kind: tar.Kind.Regular
+                    mode: mode
+                    size: st.len
+                    link: ""
+                })
+            }
+            std.sys.FileKind.Symlink => {
+                let target = std.sys.Fs.read_link(abs_path) catch {
+                    e => fail Stage0Error.Io { err: e }
+                }
+                let hdr = tar.Header {
+                    path: rel_path.clone()
+                    link: target.clone()
+                    kind: tar.Kind.Symlink
+                    mode: 0o777u32
+                }
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                writer.end_entry(mut tar_buf) catch {
+                    e => fail Stage0Error.Tar { err: e }
+                }
+                push_encoded(mut enc, mut tar_buf, mut zst_buf, out_fd)?
+                summaries.push(ArchiveEntrySummary {
+                    path: rel_path
+                    kind: tar.Kind.Symlink
+                    mode: 0o777u32
+                    size: 0
+                    link: target
+                })
+            }
+            std.sys.FileKind.Other => {
+                // Skip FIFOs, sockets, and device nodes.
+            }
+        }
+    }
+}
+
+pub fn pack_dir_to_tar_zst(src_dir: str, out_archive: str) -> Vec<ArchiveEntrySummary> needs { std.sys.Fs } fails { Stage0Error } {
+    let out_fd = std.sys.Fs.open(out_archive, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+    let enc_opts = std.compress.zstd.EncodeOptions {
+        window_log: 17
+        checksum: true
+        content_size: .None
+    }
+    let enc = std.compress.zstd.Encoder.with_options(enc_opts)
+    let tar_buf: Vec<u8> = []
+    let zst_buf: Vec<u8> = []
+    let summaries: Vec<ArchiveEntrySummary> = []
+
+    let op_err: Option<Stage0Error> = .None
+    pack_walk(src_dir, "", mut writer, mut enc, mut tar_buf, mut zst_buf, out_fd, mut summaries) catch {
+        e => op_err = .Some(e)
+    }
+
+    if op_err.is_none() {
+        tar.Writer.finish(move writer, mut tar_buf) catch {
+            e => op_err = .Some(Stage0Error.Tar { err: e })
+        }
+    }
+    if op_err.is_none() && !tar_buf.is_empty() {
+        enc.push(tar_buf.view_of(), mut zst_buf)
+        tar_buf.clear()
+    }
+    if op_err.is_none() {
+        std.compress.zstd.Encoder.finish(move enc, mut zst_buf) catch {
+            e => op_err = .Some(Stage0Error.ZstdEncode { err: e })
+        }
+    }
+    if op_err.is_none() && !zst_buf.is_empty() {
+        std.sys.Fs.write_all(out_fd, zst_buf.view_of()) catch {
+            e => op_err = .Some(Stage0Error.Io { err: e })
+        }
+    }
+    close_or_fail(move out_fd, move op_err)?
+    summaries
+}
+
+priv fn chmod_open_fd(fd: view std.os.Fd, mode: u32) needs { std.os.Libc } fails { Stage0Error } {
+    let raw = fd.borrow().raw_fd()
+    std.os.fchmod(raw, mode & 0o777u32) catch {
+        e => fail Stage0Error.Errno { err: e }
+    }
+}
+
+priv fn chmod_path_nofollow(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { Stage0Error } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let ch_err: Option<Stage0Error> = .None
+    chmod_open_fd(fd, mode) catch {
+        e => ch_err = .Some(e)
+    }
+    close_or_fail(move fd, move ch_err)?
+}
+
+priv fn ensure_parent_dir(abs_path: str) needs { std.sys.Fs } fails { Stage0Error } {
+    let parent = std.path.parent(abs_path) catch {
+        NotFound => return
+    }
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            e => fail Stage0Error.Io { err: e }
+        }
+    }
+}
+
+priv fn drain_reader(
+    mut reader: tar.Reader,
+    dst_dir: str,
+    mut active_fd: Option<std.os.Fd>,
+    mut active_mode: u32,
+    mut dir_modes: Vec<DirModeRecord>,
+    mut summaries: Vec<ArchiveEntrySummary>,
+) -> bool needs { std.sys.Fs, std.os.Libc } fails { Stage0Error } {
+    loop {
+        let step = reader.next() catch {
+            e => fail Stage0Error.Tar { err: e }
+        }
+        match step {
+            tar.Step.NeedMore => return false
+            tar.Step.End => return true
+            tar.Step.Entry { header } => {
+                validate_rel_path(header.path)?
+                let abs_path = std.path.join(dst_dir, header.path)
+                let clean_mode = header.mode & 0o777u32
+                match header.kind {
+                    tar.Kind.Directory => {
+                        std.sys.Fs.make_dir_all(abs_path) catch {
+                            e => fail Stage0Error.Io { err: e }
+                        }
+                        dir_modes.push(DirModeRecord { path: abs_path, mode: clean_mode })
+                        summaries.push(ArchiveEntrySummary {
+                            path: header.path
+                            kind: tar.Kind.Directory
+                            mode: clean_mode
+                            size: 0
+                            link: ""
+                        })
+                    }
+                    tar.Kind.Regular => {
+                        ensure_parent_dir(abs_path)?
+                        let os_path = std.path.OsPath.from_str(abs_path)
+                        let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNoFollow, 0o600u32) catch {
+                            e => fail Stage0Error.Io { err: e }
+                        }
+                        let prev_fd = std.mem.replace(mut active_fd, .Some(move fd))
+                        close_opt_fd(move prev_fd, .None)?
+                        active_mode = clean_mode
+                        summaries.push(ArchiveEntrySummary {
+                            path: header.path
+                            kind: tar.Kind.Regular
+                            mode: clean_mode
+                            size: header.size
+                            link: ""
+                        })
+                    }
+                    tar.Kind.Symlink => {
+                        validate_symlink_target(header.path, header.link)?
+                        ensure_parent_dir(abs_path)?
+                        std.sys.Fs.symlink(header.link, abs_path) catch {
+                            e => fail Stage0Error.Io { err: e }
+                        }
+                        summaries.push(ArchiveEntrySummary {
+                            path: header.path
+                            kind: tar.Kind.Symlink
+                            mode: 0o777u32
+                            size: 0
+                            link: header.link
+                        })
+                    }
+                    tar.Kind.Hardlink => {
+                        fail Stage0Error.UnsafePath { path: header.path }
+                    }
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if active_fd is .Some(fd) {
+                    let slice = reader.buffer()[at..at + len]
+                    std.sys.Fs.write_all(fd, slice) catch {
+                        e => fail Stage0Error.Io { err: e }
+                    }
+                }
+            }
+            tar.Step.EntryEnd => {
+                match move std.mem.replace(mut active_fd, .None) {
+                    .Some(fd) => {
+                        let ch_err: Option<Stage0Error> = .None
+                        chmod_open_fd(fd, active_mode) catch {
+                            e => ch_err = .Some(e)
+                        }
+                        close_or_fail(move fd, move ch_err)?
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+}
+
+pub struct GpgJob {
+    pub in_path: str
+    pub out_path: str
+    pub passphrase: str
+    pub gpg_home: str
+}
+
+priv fn close_or_fail(move fd: std.os.Fd, move prev: Option<Stage0Error>) needs { std.sys.Fs } fails { Stage0Error } {
+    let close_res = try std.sys.Fs.close(move fd)
+    match move prev {
+        .Some(err) => fail err
+        .None => ()
+    }
+    match close_res {
+        .Ok(_) => ()
+        .Err(e) => fail Stage0Error.Io { err: e }
+    }
+}
+
+priv fn close_opt_fd(move opt: Option<std.os.Fd>, move prev: Option<Stage0Error>) needs { std.sys.Fs } fails { Stage0Error } {
+    match move opt {
+        .Some(fd) => close_or_fail(move fd, move prev)?
+        .None => {
+            match move prev {
+                .Some(err) => fail err
+                .None => ()
+            }
+        }
+    }
+}
+
+pub fn unpack_tar_zst_to_dir(archive_path: str, dst_dir: str) -> Vec<ArchiveEntrySummary> needs { std.sys.Fs, std.os.Libc } fails { Stage0Error } {
+    std.sys.Fs.make_dir_all(dst_dir) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let in_fd = std.sys.Fs.open(archive_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let dec = std.compress.zstd.Decoder.new()
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let plain_buf: Vec<u8> = []
+    let active_fd: Option<std.os.Fd> = .None
+    let active_mode: u32 = 0o600u32
+    let dir_modes: Vec<DirModeRecord> = []
+    let summaries: Vec<ArchiveEntrySummary> = []
+    let finished = false
+    let loop_err: Option<Stage0Error> = .None
+
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                loop_err = .Some(Stage0Error.Io { err: e })
+                break
+            }
+        }
+        if n == 0 {
+            break
+        }
+        plain_buf.clear()
+        dec.push(chunk.view_of(), mut plain_buf) catch {
+            e => {
+                loop_err = .Some(Stage0Error.ZstdDecode { err: e })
+                break
+            }
+        }
+        if !plain_buf.is_empty() {
+            reader.push(plain_buf.view_of())
+            let done = drain_reader(mut reader, dst_dir, mut active_fd, mut active_mode, mut dir_modes, mut summaries) catch {
+                e => {
+                    loop_err = .Some(e)
+                    break
+                }
+            }
+            if done {
+                finished = true
+            }
+        }
+    }
+    let in_close_res = try std.sys.Fs.close(move in_fd)
+    let op_err: Option<Stage0Error> = move loop_err
+    if op_err.is_none() {
+        match move in_close_res {
+            .Ok(_) => ()
+            .Err(e) => op_err = .Some(Stage0Error.Io { err: e })
+        }
+    }
+
+    plain_buf.clear()
+    if op_err.is_none() {
+        let _ = std.compress.zstd.Decoder.finish(move dec, mut plain_buf) catch {
+            e => {
+                op_err = .Some(Stage0Error.ZstdDecode { err: e })
+                0u64
+            }
+        }
+    }
+    if op_err.is_none() {
+        if !plain_buf.is_empty() {
+            reader.push(plain_buf.view_of())
+        }
+        reader.finish()
+        if !finished {
+            let done = drain_reader(mut reader, dst_dir, mut active_fd, mut active_mode, mut dir_modes, mut summaries) catch {
+                e => {
+                    op_err = .Some(e)
+                    false
+                }
+            }
+            let _ = done
+        }
+    }
+    close_opt_fd(move active_fd, move op_err)?
+
+    // Apply directory modes deepest-first so read-only parent directories do not block child creation.
+    let i = dir_modes.len()
+    while i > 0 {
+        i -= 1
+        if dir_modes.get_view(i) is .Some(rec) {
+            chmod_path_nofollow(rec.path, rec.mode)?
+        }
+    }
+
+    summaries
+}
+
+pub fn has_tool(name: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("which")
+    std.sys.arg(mut cmd, name)
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_gpg_with_passphrase(args: Vec<str>, passphrase: str) needs { std.sys.Process } fails { Stage0Error } {
+    let cmd = std.sys.command("gpg")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    let pass_line = std.bytes.Bytes.new()
+    pass_line.push_str(passphrase)
+    pass_line.push_byte(10u8)
+    child.write_all(pass_line.view_of()) catch {
+        e => {
+            child.abort()
+            fail Stage0Error.Io { err: e }
+        }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => fail Stage0Error.Io { err: e }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => ()
+        std.sys.Exit.Code { code } => fail Stage0Error.ToolFailed { tool: "gpg", code: code, stderr: out.stderr }
+        _ => fail Stage0Error.ToolFailed { tool: "gpg", code: 255u8, stderr: out.stderr }
+    }
+}
+
+pub fn encrypt_file_gpg(job: GpgJob) needs { std.sys.Process } fails { Stage0Error } {
+    let args: Vec<str> = [
+        "--homedir", job.gpg_home.clone(),
+        "--batch", "--yes",
+        "--pinentry-mode", "loopback",
+        "--passphrase-fd", "0",
+        "--symmetric",
+        "--cipher-algo", "AES256",
+        "--output", job.out_path.clone(),
+        job.in_path.clone(),
+    ]
+    run_gpg_with_passphrase(args, job.passphrase)?
+}
+
+pub fn decrypt_file_gpg(job: GpgJob) needs { std.sys.Process } fails { Stage0Error } {
+    let args: Vec<str> = [
+        "--homedir", job.gpg_home.clone(),
+        "--batch", "--yes",
+        "--pinentry-mode", "loopback",
+        "--passphrase-fd", "0",
+        "--decrypt",
+        "--output", job.out_path.clone(),
+        job.in_path.clone(),
+    ]
+    run_gpg_with_passphrase(args, job.passphrase)?
+}

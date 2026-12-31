@@ -1,0 +1,9 @@
+namespace bloot_core
+
+pub fn greet() -> str {
+    "hello from bloot_core\n"
+}
+
+test "greets" {
+    assert greet() == "hello from bloot_core\n"
+}

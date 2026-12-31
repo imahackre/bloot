@@ -1,0 +1,13 @@
+namespace bloot
+
+pub fn usage() -> str {
+    "bloot 0.1.0-dev (Stage 0) - single-USB Linux backup, bootable ISO, and restore tool\n\nCommands (planned):\n  bloot init <device>          Partition USB (BLOOT_EFI + BLOOT_DATA) and install GRUB\n  bloot scan                   Preview files and total size to back up\n  bloot backup <usb>           Create encrypted backup and manifest on USB\n  bloot verify <usb>           Decrypt and verify every archived entry against manifest\n  bloot add-iso <iso> <usb>    Copy ISO, verify checksum, and update GRUB menu\n  bloot restore <usb>          Preview and restore files safely into $$HOME\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(usage())?
+}
+
+test "usage mentions bloot" {
+    assert usage().contains("bloot 0.1.0-dev")
+}

@@ -1,0 +1,224 @@
+namespace bloot_core
+
+priv fn write_file_with_mode(path: str, data: [u8], mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let os_path = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?
+    let write_res = try {
+        std.sys.Fs.write_all(fd, data)?
+    }
+    let raw = fd.borrow().raw_fd()
+    let ch_res = try {
+        std.os.fchmod(raw, mode & 0o777u32)?
+    }
+    std.sys.Fs.close(move fd)?
+    write_res?
+    ch_res?
+}
+
+test "stage0 tar pax roundtrip and path escape rejection" {
+    // 1. PAX round-trip with >110-char path and nested entries
+    let long_name = "deep/directory/with/a/very/long/segment/name/exceeding/one/hundred/bytes/for/pax/extended/header/verification/note.txt"
+    let writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+    let buf: Vec<u8> = []
+    let payload = std.bytes.of_str("hello from bloot pax")
+    let hdr = tar.Header {
+        path: long_name.clone()
+        kind: tar.Kind.Regular
+        size: payload.len()
+        mode: 0o640u32
+    }
+    writer.write_entry(hdr, payload.view_of(), mut buf)?
+    tar.Writer.finish(move writer, mut buf)?
+
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    reader.push(buf.view_of())
+    reader.finish()
+
+    let seen_path = ""
+    let seen_mode: u32 = 0u32
+    let seen_data = std.bytes.Bytes.new()
+    loop {
+        match reader.next()? {
+            tar.Step.Entry { header } => {
+                seen_path = header.path
+                seen_mode = header.mode
+            }
+            tar.Step.Data { at, len } => {
+                seen_data.push_bytes(reader.buffer()[at..at + len])
+            }
+            tar.Step.EntryEnd => ()
+            tar.Step.End => break
+            tar.Step.NeedMore => break
+        }
+    }
+    assert seen_path == long_name
+    assert seen_mode == 0o640u32
+    assert seen_data.to_str()? == "hello from bloot pax"
+
+    // 2. Crafted parent-escape path must be rejected by tar.Options.extract()
+    let raw_writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
+    let evil_buf: Vec<u8> = []
+    let evil_hdr = tar.Header.file("../escape.txt", 4)
+    raw_writer.write_entry(evil_hdr, std.bytes.of_str("evil").view_of(), mut evil_buf)?
+    tar.Writer.finish(move raw_writer, mut evil_buf)?
+
+    let strict = tar.Reader.with_options(tar.Options.extract())
+    strict.push(evil_buf.view_of())
+    strict.finish()
+    let step_res = try strict.next()
+    let rejected = match step_res {
+        .Err(tar.Error.PathRejected { .. }) => true
+        _ => false
+    }
+    assert rejected
+}
+
+test "stage0 zstd streaming roundtrip and system tar interop" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_s0_zstd_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let src = tmp.join("src")?
+        let dst = tmp.join("dst")?
+        let archive = tmp.join("backup.tar.zst")?
+        let raw_tar = tmp.join("backup.tar")?
+
+        std.sys.Fs.make_dir_all(std.path.join(src, "docs"))?
+        std.sys.write_text(std.path.join(src, "docs/readme.txt"), "bloot streaming zstd verification\n")?
+
+        let packed = pack_dir_to_tar_zst(src, archive)?
+        assert packed.len() >= 2
+
+        let unpacked = unpack_tar_zst_to_dir(archive, dst)?
+        assert unpacked.len() == packed.len()
+        assert std.sys.Fs.read_text(std.path.join(dst, "docs/readme.txt"))? == "bloot streaming zstd verification\n"
+
+        // Differential check: system zstd + system tar must read Blood-generated archive cleanly.
+        let zcmd = std.sys.command("zstd")
+        std.sys.arg(mut zcmd, "-d")
+        std.sys.arg(mut zcmd, "-f")
+        std.sys.arg(mut zcmd, archive)
+        std.sys.arg(mut zcmd, "-o")
+        std.sys.arg(mut zcmd, raw_tar)
+        let _ = std.sys.Process.run(zcmd)?
+
+        let tcmd = std.sys.command("tar")
+        std.sys.arg(mut tcmd, "-tf")
+        std.sys.arg(mut tcmd, raw_tar)
+        let tout = std.sys.Process.run(tcmd)?
+        assert tout.stdout.contains("docs/readme.txt")
+    }
+}
+
+test "stage0 preserves posix modes and valid plus broken symlinks" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_s0_posix_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let src = tmp.join("src")?
+        let dst = tmp.join("dst")?
+        let archive = tmp.join("posix.tar.zst")?
+
+        let ssh_dir = std.path.join(src, ".ssh")
+        let bin_dir = std.path.join(src, "bin")
+        let notes_dir = std.path.join(src, "notes")
+        std.sys.Fs.make_dir_all(ssh_dir)?
+        std.sys.Fs.make_dir_all(bin_dir)?
+        std.sys.Fs.make_dir_all(notes_dir)?
+
+        write_file_with_mode(std.path.join(ssh_dir, "id_ed25519"), std.bytes.of_str("PRIVATE-KEY-FIXTURE").view_of(), 0o600u32)?
+        write_file_with_mode(std.path.join(bin_dir, "run.sh"), std.bytes.of_str("#!/bin/sh\necho ok\n").view_of(), 0o755u32)?
+        write_file_with_mode(std.path.join(src, "doc.txt"), std.bytes.of_str("target doc").view_of(), 0o644u32)?
+        std.sys.Fs.symlink("../doc.txt", std.path.join(notes_dir, "latest.txt"))?
+        std.sys.Fs.symlink("missing_target.txt", std.path.join(notes_dir, "dangling"))?
+
+        // Lock .ssh directory mode to 0700 after creating child file.
+        let ssh_fd = std.sys.Fs.open(ssh_dir, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let ch_ssh = try { std.os.fchmod(ssh_fd.borrow().raw_fd(), 0o700u32)? }
+        std.sys.Fs.close(move ssh_fd)?
+        ch_ssh?
+
+        let _ = pack_dir_to_tar_zst(src, archive)?
+        let _ = unpack_tar_zst_to_dir(archive, dst)?
+
+        let st_ssh = std.sys.Fs.lstat(std.path.join(dst, ".ssh"))?
+        assert (st_ssh.mode & 0o777u16) == 0o700u16
+
+        let st_key = std.sys.Fs.lstat(std.path.join(dst, ".ssh/id_ed25519"))?
+        assert (st_key.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_text(std.path.join(dst, ".ssh/id_ed25519"))? == "PRIVATE-KEY-FIXTURE"
+
+        let st_bin = std.sys.Fs.lstat(std.path.join(dst, "bin/run.sh"))?
+        assert (st_bin.mode & 0o777u16) == 0o755u16
+
+        let st_valid = std.sys.Fs.lstat(std.path.join(dst, "notes/latest.txt"))?
+        assert st_valid.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(std.path.join(dst, "notes/latest.txt"))? == "../doc.txt"
+
+        let st_broken = std.sys.Fs.lstat(std.path.join(dst, "notes/dangling"))?
+        assert st_broken.kind == std.sys.FileKind.Symlink
+        assert std.sys.Fs.read_link(std.path.join(dst, "notes/dangling"))? == "missing_target.txt"
+    }
+}
+
+test "stage0 external encryption roundtrip and tamper rejection" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_s0_crypto_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let src = tmp.join("src")?
+        let archive = tmp.join("backup.tar.zst")?
+        let encrypted = tmp.join("backup.tar.zst.gpg")?
+        let decrypted = tmp.join("decrypted.tar.zst")?
+        let tampered = tmp.join("tampered.tar.zst.gpg")?
+        let bad_out = tmp.join("bad_out.tar.zst")?
+        let gpg_home = tmp.join("gnupg")?
+
+        std.sys.Fs.make_dir_all(src)?
+        std.sys.Fs.make_dir_all(gpg_home)?
+        let gh_fd = std.sys.Fs.open(gpg_home, std.sys.OpenHow.ReadNonBlockNoFollow)?
+        let ch_gh = try { std.os.fchmod(gh_fd.borrow().raw_fd(), 0o700u32)? }
+        std.sys.Fs.close(move gh_fd)?
+        ch_gh?
+
+        std.sys.write_text(std.path.join(src, "secret.txt"), "top secret home backup fixture")?
+        let _ = pack_dir_to_tar_zst(src, archive)?
+        let orig_bytes = std.sys.Fs.read(archive)?
+
+        encrypt_file_gpg(GpgJob {
+            in_path: archive.clone()
+            out_path: encrypted.clone()
+            passphrase: "bloot-stage0-passphrase"
+            gpg_home: gpg_home.clone()
+        })?
+        decrypt_file_gpg(GpgJob {
+            in_path: encrypted.clone()
+            out_path: decrypted.clone()
+            passphrase: "bloot-stage0-passphrase"
+            gpg_home: gpg_home.clone()
+        })?
+        assert std.sys.Fs.read(decrypted)? == orig_bytes
+
+        // Wrong passphrase must fail.
+        let wrong_res = try decrypt_file_gpg(GpgJob {
+            in_path: encrypted.clone()
+            out_path: bad_out.clone()
+            passphrase: "wrong-passphrase"
+            gpg_home: gpg_home.clone()
+        })
+        assert wrong_res.is_err()
+
+        // Flipping 1 bit in ciphertext must fail authenticated decryption.
+        let enc_bytes = std.sys.Fs.read(encrypted)?
+        assert enc_bytes.len() > 16
+        let mid = enc_bytes.len() / 2
+        let mut_slice = enc_bytes.items.slice_mut(mid, mid + 1)
+        mut_slice[0] = mut_slice[0] ^ 1u8
+        std.sys.Fs.write(tampered, enc_bytes)?
+
+        let tamper_res = try decrypt_file_gpg(GpgJob {
+            in_path: tampered
+            out_path: bad_out
+            passphrase: "bloot-stage0-passphrase"
+            gpg_home: gpg_home
+        })
+        assert tamper_res.is_err()
+    }
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "bloot"
+    version: "0.1.0"
+    entry: "bloot.main"
+    deps: [
+        Dep { name: "bloot_core", source: .Path { path: "../core" }, allow_ffi: true }
+    ]
+}
