@@ -1,870 +1,1848 @@
 namespace bloot_gui
 
-priv fn step_label(num: str, name: str, done: bool, active: bool) -> str {
-    if done { "[OK] $num. $name" } else if active { "[>>] $num. $name" } else { "$num. $name" }
+@derive(Eq, Show, Copy)
+pub enum InfoTopic {
+    Iso
+    Files
+    Usb
+    Restore
 }
 
-priv fn verify_status_badge(s: bloot_core.VerifyCheckState) -> (str, Tone) {
-    match s {
-        .Pending => ("[PENDING]", .Neutral)
-        .Passed => ("[PASS]", .Ok)
-        .Failed => ("[FAIL]", .Danger)
+@derive(Eq, Show, Copy)
+pub enum ActiveSheet {
+    None
+    DrivePicker
+    FilesPicker
+    IsoDetails
+    VerifySheet
+    InfoSheet { topic: InfoTopic }
+}
+
+@derive(Eq, Show, Copy)
+pub enum FilesSheetTab {
+    Browse
+    Rules
+    Summary
+}
+
+@derive(Eq, Show, Copy)
+pub enum BusyKind {
+    None
+    FormatUsb
+    Backup
+    Iso
+    Verify
+    Restore
+    Scan
+}
+
+pub struct GuiState {
+    pub app: bloot_core.AppState
+    pub sheet: ActiveSheet = .None
+    pub files_tab: FilesSheetTab = .Browse
+    pub sheet_help_open: bool = false
+    pub portal_target: PortalTarget = .None
+    pub portal_active: bool = false
+    pub busy: bool = false
+    pub busy_kind: BusyKind = .None
+    pub busy_label: str = ""
+    pub busy_pct: u32 = 0u32
+    pub busy_indeterminate: bool = false
+    pub spinner_phase: f32 = 0.0
+}
+
+@derive(Eq, Show)
+pub enum GuiMsg {
+    Core { msg: bloot_core.AppMsg }
+    OpenSheet { sheet: ActiveSheet }
+    CloseSheet
+    ToggleSheetHelp
+    SetFilesTab { tab: FilesSheetTab }
+    BrowseNative { target: PortalTarget }
+    PollPortal
+    TickJob
+    PickDriveAndClose { path: str }
+    SmartNext
+    DismissBanner
+}
+
+pub fn default_gui_state(home_dir: str) -> GuiState {
+    GuiState { app: bloot_core.default_app_state(home_dir) }
+}
+
+pub fn sample_gui_state() -> GuiState {
+    GuiState { app: bloot_core.sample_test_state() }
+}
+
+/// Auto-selects the USB stick on startup when exactly one eligible removable stick is plugged in.
+pub fn auto_select_sole_usb(mut st: GuiState) {
+    if !st.app.selected_device_path.is_empty() {
+        return
+    }
+    let count: u64 = 0u64
+    let path = ""
+    for cand in st.app.devices {
+        if cand.eligible {
+            count += 1u64
+            path = cand.device.path.clone()
+        }
+    }
+    if count == 1u64 {
+        let _ = bloot_core.reduce_app_msg(mut st.app, .SelectDevice { path: path })
+        st.app.notice = ""
     }
 }
 
-priv fn draw_rail_wide(st: bloot_core.AppState, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    let rail_st = v.style(ui.Style {
-        bg: .Some(pal.rail_bg)
-        border_w: 1.0
-        border: .Some(pal.border)
-        pad: ui.Insets.all(14.0)
-    })
-    v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 220.0 }, h: .Fill, gap: 10.0 }, |mut v| {
-        let brand_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(17.0, scale), ui.FACE_SEMIBOLD)
-            color: .Some(pal.text)
-        })
-        let sub_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(11.5, scale), ui.FACE_REGULAR)
-            color: .Some(pal.text_muted)
-        })
-        v.text_box("brand", "bloot", .Fill, .Hug, brand_st)
-        v.text_box("sub", "Single-USB Linux Migration", .Fill, .Hug, sub_st)
-
-        let is_prep = st.mode is .Prepare
-        bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
-        bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
-
-        if is_prep {
-            let sec_st = v.style(ui.Style {
-                font: ui.Font.sized(font_pt(11.5, scale), ui.FACE_MEDIUM)
-                color: .Some(pal.text_muted)
-            })
-            v.text_box("steps_hdr", "PREPARE STEPS", .Fill, .Hug, sec_st)
-            bloot_button(mut v, "step_drive", step_label("1", "Drive", st.usb_prepared, st.step is .Drive), BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
-            bloot_button(mut v, "step_backup", step_label("2", "Backup", st.backup_done, st.step is .Backup), BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
-            bloot_button(mut v, "step_iso", step_label("3", "Add ISO", st.iso_added, st.step is .AddIso), BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
-            bloot_button(mut v, "step_verify", step_label("4", "Verify", st.verified_done, st.step is .Verify), BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
+priv fn selected_device_model(app: bloot_core.AppState) -> str {
+    for cand in app.devices {
+        if cand.device.path == app.selected_device_path {
+            return if cand.device.model.is_empty() { cand.device.name.clone() } else { cand.device.model.clone() }
         }
-
-        v.spacer("rail_flex", .Fixed { pt: 1.0 }, .Fill)
-        let theme_lbl = match st.theme {
-            .Dark => "Switch to Light"
-            .Light => "Switch to Dark"
-        }
-        bloot_button(mut v, "toggle_theme", theme_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleTheme)
-        let mot_lbl = if st.reduced_motion { "Motion: Reduced" } else { "Motion: Full" }
-        bloot_button(mut v, "toggle_motion", mot_lbl, BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .ToggleReducedMotion)
-    })
+    }
+    ""
 }
 
-priv fn draw_topbar_compact(st: bloot_core.AppState, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    let bar_st = v.style(ui.Style {
-        bg: .Some(pal.rail_bg)
-        border_w: 1.0
-        border: .Some(pal.border)
-        pad: ui.Insets.xy(12.0, 10.0)
-    })
-    v.col("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-        let is_prep = st.mode is .Prepare
-        let stacked = scale >= 1.5
-        if stacked {
-            bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
-            bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
-        } else {
-            v.row("mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
-                bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
-                let theme_lbl = match st.theme {
-                    .Dark => "Light"
-                    .Light => "Dark"
-                }
-                bloot_button(mut v, "toggle_theme", theme_lbl, BtnSpec { variant: .Ghost, scale: scale }, pal, .ToggleTheme)
-            })
+priv fn selected_device_size(app: bloot_core.AppState) -> u64 {
+    for cand in app.devices {
+        if cand.device.path == app.selected_device_path {
+            return cand.device.size
         }
-        if is_prep {
-            if stacked {
-                v.row("step_row_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    bloot_button(mut v, "step_drive", "1. Drive", BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
-                    bloot_button(mut v, "step_backup", "2. Backup", BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
+    }
+    0u64
+}
+
+priv fn selected_device_existing_labels(app: bloot_core.AppState) -> str {
+    for cand in app.devices {
+        if cand.device.path == app.selected_device_path {
+            let info = bloot_core.inspect_bloot_usb_partitions(cand.device)
+            return bloot_core.format_existing_labels(info.existing_labels)
+        }
+    }
+    ""
+}
+
+priv fn eligible_usb_count(app: bloot_core.AppState) -> u64 {
+    let n: u64 = 0u64
+    for cand in app.devices {
+        if cand.eligible {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn total_planned_bytes(app: bloot_core.AppState) -> u64 {
+    let bkp = if app.backup_done { app.backup_bytes } else { bloot_core.selected_backup_bytes(app) }
+    let iso = match app.iso_status {
+        .Supported { size_bytes, .. } => size_bytes
+        _ => 0u64
+    }
+    bkp + iso
+}
+
+priv fn planned_space_ratio(app: bloot_core.AppState) -> f32 {
+    if app.usb_free_bytes == 0u64 {
+        return 0.0
+    }
+    let used = total_planned_bytes(app).to_f64()
+    let free = app.usb_free_bytes.to_f64()
+    let r = (used / free).to_f32()
+    if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+}
+
+priv fn smart_cta(st: GuiState) -> (str, BtnVariant, IconKind, bool) {
+    let app = st.app
+    let has_usb = bloot_core.selected_device_is_eligible(app)
+    let has_files = !app.include_paths.is_empty()
+    let (pass_ok, _) = bloot_core.passphrase_validation(app)
+    let has_iso = app.iso_status is .Supported { .. }
+
+    if !has_usb {
+        return ("Select USB", .Secondary, .Usb, false)
+    }
+    if !app.usb_prepared {
+        return ("Format USB", .Primary, .Bolt, false)
+    }
+    if has_files && !app.backup_done {
+        if !pass_ok {
+            return ("Set Password", .Primary, .Lock, false)
+        }
+        return ("Encrypt Backup", .Primary, .Shield, !bloot_core.can_start_backup(app))
+    }
+    if has_iso && !app.iso_added {
+        return ("Write ISO", .Primary, .Disc, !bloot_core.can_add_iso(app))
+    }
+    if !app.verified_done {
+        return ("Verify USB", .Primary, .Check, false)
+    }
+    ("USB Ready", .Success, .Check, false)
+}
+
+priv fn apply_core(mut st: GuiState, msg: bloot_core.AppMsg) -> bloot_core.AppEffect {
+    bloot_core.reduce_app_msg(mut st.app, msg)
+}
+
+/// Applies a picked native file/folder path to state and returns any follow-up `AppEffect`.
+pub fn apply_picked_path(mut st: GuiState, target: PortalTarget, path: str) -> bloot_core.AppEffect {
+    let clean = path.trim().clone()
+    if clean.is_empty() {
+        return .None
+    }
+    match target {
+        .IsoFile => {
+            let _ = apply_core(mut st, .SetIsoPath { text: clean })
+            apply_core(mut st, .InspectIso)
+        }
+        .BackupOutDir => {
+            apply_core(mut st, .SetBackupOutDir { text: clean })
+        }
+        .SourceHomeDir => {
+            let _ = apply_core(mut st, .SetHomeDir { text: clean })
+            apply_core(mut st, .ReloadHome)
+        }
+        .RestoreBackupDir => {
+            apply_core(mut st, .SetRestoreBackupPath { text: clean })
+        }
+        .RestoreTargetHome => {
+            apply_core(mut st, .SetRestoreTargetHome { text: clean })
+        }
+        .None => .None
+    }
+}
+
+/// Pure reducer for `GuiMsg`. Returns `(core_effect, start_portal_target)` for live or simulated execution.
+pub fn reduce_gui_msg(mut st: GuiState, msg: GuiMsg) -> (bloot_core.AppEffect, PortalTarget) {
+    match msg {
+        .TickJob => (.None, .None)
+        .Core { msg: core_msg } => {
+            if st.busy {
+                match core_msg {
+                    .ToggleTheme | .SetTextScale { .. } | .ToggleReducedMotion => ()
+                    _ => return (.None, .None)
+                }
+            }
+            let eff = apply_core(mut st, core_msg)
+            if st.app.erase_modal_open {
+                st.sheet = .None
+            }
+            (eff, .None)
+        }
+        .OpenSheet { sheet } => {
+            if st.busy && !(sheet is .InfoSheet { .. }) {
+                return (.None, .None)
+            }
+            st.sheet = sheet
+            st.sheet_help_open = false
+            st.app.error_msg = ""
+            if (sheet is .FilesPicker) && st.app.browser_entries.is_empty() {
+                return (.LoadBrowserDir, .None)
+            }
+            (.None, .None)
+        }
+        .CloseSheet => {
+            st.sheet = .None
+            st.sheet_help_open = false
+            (.None, .None)
+        }
+        .ToggleSheetHelp => {
+            st.sheet_help_open = !st.sheet_help_open
+            (.None, .None)
+        }
+        .SetFilesTab { tab } => {
+            st.files_tab = tab
+            if (tab is .Summary) && !st.app.scan_fresh && !st.app.include_paths.is_empty() && !st.busy {
+                return (.RunScan, .None)
+            }
+            (.None, .None)
+        }
+        .BrowseNative { target } => {
+            if st.busy {
+                return (.None, .None)
+            }
+            st.app.error_msg = ""
+            (.None, target)
+        }
+        .PollPortal => (.None, .None)
+        .PickDriveAndClose { path } => {
+            if st.busy {
+                return (.None, .None)
+            }
+            let eff = apply_core(mut st, .SelectDevice { path: path.clone() })
+            if st.app.error_msg.is_empty() {
+                st.sheet = .None
+            }
+            (eff, .None)
+        }
+        .SmartNext => {
+            if st.busy {
+                return (.None, .None)
+            }
+            let app = st.app
+            let has_usb = bloot_core.selected_device_is_eligible(app)
+            let has_files = !app.include_paths.is_empty()
+            let (pass_ok, _) = bloot_core.passphrase_validation(app)
+            let has_iso = app.iso_status is .Supported { .. }
+
+            if !has_usb {
+                st.sheet = .DrivePicker
+                return (.None, .None)
+            }
+            if !app.usb_prepared {
+                st.sheet = .None
+                return (apply_core(mut st, .OpenEraseModal), .None)
+            }
+            if has_files && !app.backup_done {
+                if !pass_ok {
+                    st.sheet = .FilesPicker
+                    return (.None, .None)
+                }
+                return (apply_core(mut st, .StartBackup), .None)
+            }
+            if has_iso && !app.iso_added {
+                return (apply_core(mut st, .ApplyAddIso), .None)
+            }
+            st.sheet = .VerifySheet
+            (.None, .None)
+        }
+        .DismissBanner => {
+            st.app.error_msg = ""
+            st.app.notice = ""
+            (.None, .None)
+        }
+    }
+}
+
+priv fn draw_header(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let hdr_h = 52.0 * scale
+    let hdr_st = v.style(ui.Style {
+        bg: .Some(pal.header_bg)
+        pad: ui.Insets.xy(20.0, 0.0)
+    })
+    let hcols: [ui.GridTrack; 3] = [.Fr { n: 1.0 }, .Auto, .Fr { n: 1.0 }]
+    v.grid("hdr", ui.Box { style: hdr_st, w: .Fill, h: .Fixed { pt: hdr_h }, align: .Center }, hcols) { mut v =>
+        // Left: minimal brand wordmark
+        v.row("hdr_l", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .Start }) { mut v =>
+            v.row("brand", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                let dot_st = v.style(ui.Style {
+                    bg: .Some(pal.accent)
+                    corners: .Circle
                 })
-                v.row("step_row_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    bloot_button(mut v, "step_iso", "3. ISO", BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
-                    bloot_button(mut v, "step_verify", "4. Verify", BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
+                v.rect("dot", ui.Box { style: dot_st, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+                let name_st = v.style(ui.Style {
+                    font: mono_font(font_pt(15.0, scale), FACE_MONO_SEMI)
+                    color: .Some(pal.text)
+                    text_trim: .Cap
                 })
-            } else {
-                v.row("step_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
-                    bloot_button(mut v, "step_drive", "1. Drive", BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
-                    bloot_button(mut v, "step_backup", "2. Backup", BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
-                    bloot_button(mut v, "step_iso", "3. ISO", BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
-                    bloot_button(mut v, "step_verify", "4. Verify", BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
-                })
+                v.text("name", "bloot", name_st)
             }
         }
-    })
-}
 
-priv fn draw_drive_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "drive_card", "Step 1: Select USB Drive", "Only removable whole-disk USB drives can be selected. Internal system drives stay locked.", scale, pal, |mut v| {
-        if st.devices.is_empty() {
-            bloot_alert(mut v, "empty_usb", "[NO USB DETECTED]", "Plug in a removable USB stick (at least 2 GiB) and click Refresh Drives.", .Warn, scale, pal)
-        } else {
-            for i in 0u64..st.devices.len() {
-                let cand = st.devices[i]
-                let size_s = bloot_core.format_bytes(cand.device.size)
-                let dev_key = "dev_${i}"
-                let meta = "Bus: ${cand.device.tran}  Size: $size_s  Serial: ${cand.device.serial}"
-                if cand.eligible {
-                    let selected = st.selected_device_path == cand.device.path
-                    let row_st = v.style(ui.Style {
-                        bg: .Some(if selected { pal.info_soft_bg } else { pal.surface_alt })
-                        border_w: if selected { 2.0 } else { 1.0 }
-                        border: .Some(if selected { pal.accent } else { pal.border })
-                        radius: 6.0
-                        corners: .Rounded
-                        pad: ui.Insets.all(12.0)
-                    })
-                    v.col(dev_key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        let name_st = v.style(ui.Style {
-                            font: ui.Font.sized(font_pt(13.5, scale), ui.FACE_SEMIBOLD)
-                            color: .Some(if selected { pal.info_soft_fg } else { pal.text })
-                        })
-                        let meta_st = v.style(ui.Style {
-                            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
-                            color: .Some(if selected { pal.info_soft_fg } else { pal.text_muted })
-                        })
-                        v.text_box("title", "${cand.device.path} - ${cand.device.model}", .Fill, .Hug, name_st)
-                        v.text_box("meta", meta, .Fill, .Hug, meta_st)
-                        bloot_button(mut v, "select", if selected { "Selected (${cand.device.name})" } else { "Select ${cand.device.name}" }, BtnSpec { variant: if selected { .Primary } else { .Secondary }, fill: compact, scale: scale }, pal, .SelectDevice { path: cand.device.path.clone() })
-                    })
-                } else {
-                    let reason_lbl = match cand.refusal {
-                        .Some(r) => bloot_core.refusal_short_label(r)
-                        .None => "Locked"
-                    }
-                    let lock_st = v.style(ui.Style {
-                        bg: .Some(pal.surface_alt)
-                        border_w: 1.0
-                        border: .Some(pal.border)
-                        radius: 6.0
-                        corners: .Rounded
-                        pad: ui.Insets.all(12.0)
-                    })
-                    v.col(dev_key, ui.Box { style: lock_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        let name_st = v.style(ui.Style {
-                            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_MEDIUM)
-                            color: .Some(pal.text_muted)
-                        })
-                        let meta_st = v.style(ui.Style {
-                            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
-                            color: .Some(pal.text_muted)
-                        })
-                        v.text_box("title", "${cand.device.path} - ${cand.device.model}", .Fill, .Hug, name_st)
-                        v.text_box("meta", meta, .Fill, .Hug, meta_st)
-                        bloot_badge(mut v, "lock_badge", "[LOCKED] $reason_lbl", .Danger, scale, pal)
-                        bloot_button(mut v, "select", "Protected Drive", BtnSpec { variant: .Secondary, disabled: true, fill: compact, scale: scale }, pal, .SelectDevice { path: cand.device.path.clone() })
-                    })
-                }
+        // Center: mathematically dead-center 2-way Prepare / Restore segmented switch
+        let is_prep = st.app.mode is .Prepare
+        bloot_seg2(
+            mut v,
+            "mode_seg",
+            "Prepare",
+            "Restore",
+            is_prep,
+            scale,
+            pal,
+            .Core { msg: .SetMode { mode: .Prepare } },
+            .Core { msg: .SetMode { mode: .Restore } },
+        )
+
+        // Right: Verify trigger (Prepare only) + Theme icon toggle
+        v.row("hdr_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            if is_prep {
+                bloot_button(
+                    mut v,
+                    "open_verify",
+                    if st.app.verified_done { "Verified" } else { "Verify" },
+                    BtnSpec {
+                        variant: if st.app.verified_done { .Success } else { .Ghost }
+                        disabled: st.busy
+                        compact: true
+                        icon: .Some(if st.app.verified_done { .Check } else { .Shield })
+                        scale: scale
+                    },
+                    pal,
+                    .OpenSheet { sheet: .VerifySheet },
+                )
             }
+            bloot_icon_btn(
+                mut v,
+                "toggle_theme",
+                if pal.is_dark { "Light theme" } else { "Dark theme" },
+                if pal.is_dark { .Sun } else { .Moon },
+                scale,
+                pal,
+                .Core { msg: .ToggleTheme },
+            )
         }
-
-        let can_open = bloot_core.selected_device_is_eligible(st)
-        if compact {
-            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                bloot_button(mut v, "refresh", "Refresh Drives", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .RefreshDevices)
-                bloot_button(mut v, "open_erase", "Erase and Prepare USB", BtnSpec { variant: .Danger, disabled: !can_open, fill: true, scale: scale }, pal, .OpenEraseModal)
-            })
-        } else {
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "refresh", "Refresh Drives", BtnSpec { variant: .Secondary, scale: scale }, pal, .RefreshDevices)
-                bloot_button(mut v, "open_erase", "Erase and Prepare USB", BtnSpec { variant: .Danger, disabled: !can_open, scale: scale }, pal, .OpenEraseModal)
-            })
-        }
-    })
-}
-
-priv fn browser_state_prefix(s: bloot_core.PathSelectState) -> str {
-    match s {
-        .Included => "[x]"
-        .Partial => "[~]"
-        .Excluded => "[EXCL]"
-        .NotSelected => "[ ]"
     }
+    let line_st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.rect("hdr_line", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
 }
 
-priv fn browser_entry_kind_tag(k: bloot_core.EntryKind) -> str {
-    match k {
-        .Dir => "[DIR]"
-        .File => "[FILE]"
-        .Symlink => "[LINK]"
-    }
-}
-
-priv fn draw_selectable_path_btn(
-    mut v: ui.View<bloot_core.AppMsg>,
+priv fn draw_stage_card_shell(
+    mut v: ui.View<GuiMsg>,
     key: str,
-    label: str,
-    state: bloot_core.PathSelectState,
+    step_num: str,
+    info_topic: InfoTopic,
+    badge_label: str,
+    badge_tone: Tone,
+    badge_icon: Option<IconKind>,
+    hero_icon: IconKind,
+    hero_tone: Tone,
+    title: str,
+    line1: str,
+    line2: str,
+    active_highlight: bool,
+    compact: bool,
     scale: f32,
     pal: BlootPalette,
-    move msg: bloot_core.AppMsg,
+    footer: |mut ui.View<GuiMsg>| -> (),
 ) {
-    let (bg, fg, border) = match state {
-        .Included => (pal.info_soft_bg, pal.info_soft_fg, pal.accent)
-        .Partial => (pal.warn_soft_bg, pal.warn_soft_fg, pal.warn_soft_fg)
-        .Excluded => (pal.danger_soft_bg, pal.danger_soft_fg, pal.danger_soft_fg)
-        .NotSelected => (pal.surface_alt, pal.text, pal.border)
-    }
-    let hover_bg = ui.Color.over_srgb(bg, fg, 0.08)
-    let pressed_bg = ui.Color.over_srgb(bg, fg, 0.14)
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(font_pt(13.0, scale), ui.FACE_REGULAR, .Left)
-        bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        color: .Some(fg)
+    let card_border = if active_highlight { pal.accent } else { pal.border_strong }
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
         border_w: 1.0
-        border: .Some(border)
-        radius: 6.0
-        corners: .Rounded
-        pad: ui.Insets.xy(12.0, 8.0)
-        focus_for: id
+        border: .Some(card_border)
+        radius: RADIUS_CARD
+        corners: .Squircle
+        shadow_blur: if pal.is_dark { 0.0 } else { 14.0 }
+        shadow_dy: if pal.is_dark { 0.0 } else { 4.0 }
+        shadow_alpha: if pal.is_dark { 0.0 } else { 0.06 }
+        pad: ui.Insets.all(16.0)
     })
-    v.button_box(key, label, .Fill, .Hug, st, move msg)
-    v.describe_switch(state is .Included)
-}
-
-priv fn draw_backup_browser_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "browser_card", "Step 2: Browse & Pick Anything to Back Up", "Navigate your real folders, toggle any file or folder individually, or uncheck child items inside a selected folder.", scale, pal, |mut v| {
-        bloot_text_field(mut v, FieldConfig {
-            key: "home_dir_field"
-            label: "Source Root Directory"
-            value: st.home_dir.clone()
-            helper: ""
-            scale: scale
-        }, pal, |move next| .SetHomeDir { text: move next })
-
-        let crumb = if st.browser_dir.is_empty() {
-            "Current folder: ${st.home_dir}"
-        } else {
-            "Current folder: ${st.home_dir}/${st.browser_dir}"
-        }
-        let crumb_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MONO)
-            color: .Some(pal.text_muted)
-        })
-        v.text_box("crumb", crumb, .Fill, .Hug, crumb_st)
-
-        let hid_lbl = if st.browser_show_hidden { "Hidden: Shown" } else { "Hidden: Off" }
-        let at_root = st.browser_dir.is_empty()
-        if compact {
-            v.col("brow_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                bloot_button(mut v, "reload", "Reload Folder", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ReloadHome)
-                bloot_button(mut v, "up", "Up", BtnSpec { variant: .Secondary, disabled: at_root, fill: true, scale: scale }, pal, .BrowserUp)
-                bloot_button(mut v, "hidden", hid_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleShowHidden)
-                bloot_button(mut v, "sel_all", "Select All Here", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .SelectAllInBrowserDir)
-                bloot_button(mut v, "clr_all", "Clear All", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .ClearAllIncludes)
-            })
-        } else {
-            v.row("brow_bar_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "reload", "Reload", BtnSpec { variant: .Secondary, scale: scale }, pal, .ReloadHome)
-                bloot_button(mut v, "up", "Up", BtnSpec { variant: .Secondary, disabled: at_root, scale: scale }, pal, .BrowserUp)
-                bloot_button(mut v, "hidden", hid_lbl, BtnSpec { variant: .Secondary, scale: scale }, pal, .ToggleShowHidden)
-                bloot_button(mut v, "sel_all", "Select All Here", BtnSpec { variant: .Secondary, scale: scale }, pal, .SelectAllInBrowserDir)
-                bloot_button(mut v, "clr_all", "Clear All", BtnSpec { variant: .Ghost, scale: scale }, pal, .ClearAllIncludes)
-            })
-        }
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "brow_filter_field"
-            label: "Filter Current Folder"
-            value: st.browser_filter.clone()
-            helper: ""
-            scale: scale
-        }, pal, |move next| .SetBrowserFilter { text: move next })
-
-        let visible = bloot_core.filtered_browser_entries(st)
-        let pages = bloot_core.total_pages(visible.len(), bloot_core.BROWSER_PAGE_SIZE)
-        let page = if st.browser_page >= pages { pages - 1u64 } else { st.browser_page }
-        let start = page * bloot_core.BROWSER_PAGE_SIZE
-        let end = if start + bloot_core.BROWSER_PAGE_SIZE < visible.len() { start + bloot_core.BROWSER_PAGE_SIZE } else { visible.len() }
-
-        if visible.is_empty() {
-            bloot_alert(mut v, "brow_empty", "[EMPTY FOLDER]", "No matching files or folders here. Click Reload or Up, or add a custom path below.", .Info, scale, pal)
-        } else {
-            for i in start..end {
-                let entry = visible[i]
-                let sel_state = bloot_core.path_selection_state(st, entry.rel_path)
-                let pref = browser_state_prefix(sel_state)
-                let ktag = browser_entry_kind_tag(entry.kind)
-                let shown_name = bloot_core.truncate_middle(entry.name, 42u64)
-                let row_lbl = if entry.kind is .File {
-                    "$pref $ktag $shown_name (${bloot_core.format_bytes(entry.size_bytes)})"
-                } else {
-                    "$pref $ktag $shown_name"
-                }
-                let row_key = "brow_${i}"
-                if entry.kind is .Dir {
-                    if compact {
-                        v.col(row_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                            draw_selectable_path_btn(mut v, "tog", row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
-                            bloot_button(mut v, "open", "Open", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .BrowserOpenDir { rel_path: entry.rel_path.clone() })
-                        })
-                    } else {
-                        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                            draw_selectable_path_btn(mut v, "tog", row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
-                            bloot_button(mut v, "open", "Open", BtnSpec { variant: .Secondary, scale: scale }, pal, .BrowserOpenDir { rel_path: entry.rel_path.clone() })
-                        })
-                    }
-                } else {
-                    draw_selectable_path_btn(mut v, row_key, row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
-                }
+    let card_h: ui.Sizing = if compact { .Hug } else { .Fill }
+    v.col(key, ui.Box { style: card_st, w: .Fill, h: card_h, gap: 12.0 }) { mut v =>
+        // Top row: step number + (i) info button + status chip
+        v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("tl", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                let num_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_SEMI)
+                    color: .Some(pal.text_faint)
+                    text_trim: .Cap
+                })
+                v.text("num", step_num, num_st)
+                bloot_info_btn(
+                    mut v,
+                    "info",
+                    "Info about $title",
+                    InfoBtnSpec { scale: scale },
+                    pal,
+                    .OpenSheet { sheet: .InfoSheet { topic: info_topic } },
+                )
             }
+            bloot_pill(mut v, "st", badge_label, badge_tone, badge_icon, scale, pal)
         }
 
-        if pages > 1u64 {
-            let pg_lbl = "Page ${page + 1u64} of $pages (${visible.len()} items)"
-            let pg_st = v.style(ui.Style {
-                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
+        if !compact {
+            v.spacer("sp_top", .Fixed { pt: 1.0 }, .Fill)
+        }
+
+        // Center hero: tinted squircle icon halo + title + concise mono metadata
+        v.col("hero", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            let (halo_bg, halo_fg) = tone_colors(pal, hero_tone)
+            let halo_side = 56.0 * scale
+            let halo_st = v.style(ui.Style {
+                bg: .Some(halo_bg)
+                radius: 14.0
+                corners: .Squircle
+            })
+            v.row("halo", ui.Box { style: halo_st, w: .Fixed { pt: halo_side }, h: .Fixed { pt: halo_side }, align: .Center, justify: .Center }) { mut v =>
+                draw_icon(mut v, "ic", hero_icon, 26.0 * scale, 1.85, halo_fg)
+            }
+
+            let title_st = v.style(ui.Style {
+                font: ui.Font { size_pt: font_pt(15.5, scale), face: FACE_SANS_SEMI, explicit_face: true, align: .Center }
+                color: .Some(pal.text)
+            })
+            v.text_box("title", title, .Fill, .Hug, title_st)
+
+            let l1_st = v.style(ui.Style {
+                font: ui.Font { size_pt: font_pt(12.0, scale), face: FACE_MONO_MED, explicit_face: true, align: .Center, tabular_digits: true }
+                color: .Some(pal.text)
+            })
+            let l2_st = v.style(ui.Style {
+                font: ui.Font { size_pt: font_pt(11.0, scale), face: FACE_MONO_REG, explicit_face: true, align: .Center, tabular_digits: true }
                 color: .Some(pal.text_muted)
             })
-            if compact {
-                v.col("brow_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                    v.text_box("lbl", pg_lbl, .Fill, .Hug, pg_st)
-                    bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .BrowserPrevPage)
-                    bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .BrowserNextPage)
-                })
-            } else {
-                v.row("brow_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .BrowserPrevPage)
-                    v.text_box("lbl", pg_lbl, .Fill, .Hug, pg_st)
-                    bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .BrowserNextPage)
-                })
-            }
+            v.text_box("l1", line1, .Fill, .Hug, l1_st)
+            v.text_box("l2", line2, .Fill, .Hug, l2_st)
         }
 
-        bloot_text_field(mut v, FieldConfig {
-            key: "custom_path_field"
-            label: "Add Any File or Folder Path"
-            value: st.custom_path_input.clone()
-            helper: "Relative to source root (for example .config/nvim or ~/Documents/keys.txt)"
-            scale: scale
-        }, pal, |move next| .SetCustomPathInput { text: move next })
-        bloot_button(mut v, "add_custom", "Add Path", BtnSpec { variant: .Secondary, fill: compact, scale: scale }, pal, .AddCustomIncludePath)
-    })
+        if !compact {
+            v.spacer("sp_bot", .Fixed { pt: 1.0 }, .Fill)
+        }
+
+        footer(mut v)
+    }
 }
 
-priv fn draw_backup_rules_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "rules_card", "Selected Paths & Exclusion Rules", "Every selected root and every active exclusion rule is editable here.", scale, pal, |mut v| {
-        let sec_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_SEMIBOLD)
-            color: .Some(pal.text)
-        })
-        let item_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MONO)
-            color: .Some(pal.text)
-        })
-
-        v.text_box("inc_hdr", "Included Paths (${st.include_paths.len()})", .Fill, .Hug, sec_st)
-        if st.include_paths.is_empty() {
-            bloot_alert(mut v, "no_inc", "[NOTHING SELECTED]", "Select any files or folders in the browser above to build your exact backup list.", .Warn, scale, pal)
-        } else {
-            let lim = if st.include_paths.len() < 12u64 { st.include_paths.len() } else { 12u64 }
-            for i in 0u64..lim {
-                let p = st.include_paths[i]
-                let shown = bloot_core.truncate_middle(p, 48u64)
-                let rk = "inc_${i}"
-                if compact {
-                    v.col(rk, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                        v.text_box("p", shown, .Fill, .Hug, item_st)
-                        bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .RemoveIncludePath { rel_path: p.clone() })
-                    })
-                } else {
-                    v.row(rk, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        v.text_box("p", shown, .Fill, .Hug, item_st)
-                        bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, scale: scale }, pal, .RemoveIncludePath { rel_path: p.clone() })
-                    })
-                }
-            }
-        }
-
-        v.text_box("exc_hdr", "Exclusion Rules (${st.exclude_patterns.len()})", .Fill, .Hug, sec_st)
-        let exc_lim = if st.exclude_patterns.len() < 16u64 { st.exclude_patterns.len() } else { 16u64 }
-        for i in 0u64..exc_lim {
-            let pat = st.exclude_patterns[i]
-            let shown = bloot_core.truncate_middle(pat, 48u64)
-            let ek = "exc_${i}"
-            if compact {
-                v.col(ek, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                    v.text_box("p", shown, .Fill, .Hug, item_st)
-                    bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .RemoveExcludePattern { pattern: pat.clone() })
-                })
-            } else {
-                v.row(ek, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                    v.text_box("p", shown, .Fill, .Hug, item_st)
-                    bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, scale: scale }, pal, .RemoveExcludePattern { pattern: pat.clone() })
-                })
-            }
-        }
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "exc_input_field"
-            label: "Add Exclusion Rule"
-            value: st.exclude_input.clone()
-            helper: "Examples: *.log, target, Projects/build, or ./single-file.txt"
-            scale: scale
-        }, pal, |move next| .SetExcludeInput { text: move next })
-        bloot_button(mut v, "add_exc", "Add Exclusion", BtnSpec { variant: .Secondary, fill: compact, scale: scale }, pal, .AddExcludePattern)
-    })
+priv fn short_iso_profile(label: str) -> str {
+    if label.starts_with("loopback") {
+        "Loopback"
+    } else if label.starts_with("Casper") {
+        "Casper"
+    } else if label.starts_with("Fedora") {
+        "Fedora"
+    } else if label.starts_with("Arch") {
+        "Arch"
+    } else if label.starts_with("Alpine") {
+        "Alpine"
+    } else {
+        bloot_core.truncate_middle(label, 14u64)
+    }
 }
 
-priv fn draw_backup_preview_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "preview_card", "Exact Files Included in Backup", "Live scan of your exact selection. Every file listed here matches what bloot archives.", scale, pal, |mut v| {
-        let sel_bytes = bloot_core.selected_backup_bytes(st)
-        let fits = bloot_core.backup_fits_usb(st)
-        let ratio = bloot_core.backup_space_ratio(st)
-        let gauge_tone = if !fits { Tone.Danger } else if ratio >= 0.80 { Tone.Warn } else { Tone.Ok }
-        let sp_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MEDIUM)
-            color: .Some(pal.text)
-        })
-        let meta_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
-            color: .Some(pal.text_muted)
-        })
-        v.text_box("space_lbl", "Exact total: ${bloot_core.format_bytes(sel_bytes)} / Free on USB: ${bloot_core.format_bytes(st.usb_free_bytes)}", .Fill, .Hug, sp_st)
-        v.text_box("counts_lbl", "Files: ${st.scan_total_files}  Dirs: ${st.scan_total_dirs}  Symlinks: ${st.scan_total_symlinks}  Skipped: ${st.scan_skipped.len()}", .Fill, .Hug, meta_st)
-        bloot_progress(mut v, "space_bar", ratio, gauge_tone, pal)
-
-        let inc_active = st.preview_tab is .Included
-        if compact {
-            v.col("prev_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                bloot_button(mut v, "tab_inc", "Included (${st.scan_entries.len()})", BtnSpec { variant: if inc_active { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetPreviewTab { tab: .Included })
-                bloot_button(mut v, "tab_skip", "Skipped (${st.scan_skipped.len()})", BtnSpec { variant: if !inc_active { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetPreviewTab { tab: .Skipped })
-                bloot_button(mut v, "rescan", "Rescan Now", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .RefreshScan)
-            })
-        } else {
-            v.row("prev_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "tab_inc", "Included (${st.scan_entries.len()})", BtnSpec { variant: if inc_active { .Primary } else { .Secondary }, scale: scale }, pal, .SetPreviewTab { tab: .Included })
-                bloot_button(mut v, "tab_skip", "Skipped (${st.scan_skipped.len()})", BtnSpec { variant: if !inc_active { .Primary } else { .Secondary }, scale: scale }, pal, .SetPreviewTab { tab: .Skipped })
-                bloot_button(mut v, "rescan", "Rescan Now", BtnSpec { variant: .Secondary, scale: scale }, pal, .RefreshScan)
-            })
-        }
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "prev_filter_field"
-            label: "Search Exact File List"
-            value: st.preview_filter.clone()
-            helper: ""
-            scale: scale
-        }, pal, |move next| .SetPreviewFilter { text: move next })
-
-        let mono_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
-            color: .Some(pal.text)
-        })
-        if inc_active {
-            let items = bloot_core.filtered_scan_entries(st)
-            let pages = bloot_core.total_pages(items.len(), bloot_core.PREVIEW_PAGE_SIZE)
-            let page = if st.preview_page >= pages { pages - 1u64 } else { st.preview_page }
-            let start = page * bloot_core.PREVIEW_PAGE_SIZE
-            let end = if start + bloot_core.PREVIEW_PAGE_SIZE < items.len() { start + bloot_core.PREVIEW_PAGE_SIZE } else { items.len() }
-            if items.is_empty() {
-                v.text_box("prev_empty", "No included entries match the current selection/filter.", .Fill, .Hug, meta_st)
-            } else {
-                for i in start..end {
-                    let it = items[i]
-                    let kt = browser_entry_kind_tag(it.kind)
-                    let line = if it.kind is .File {
-                        "$kt ${it.rel_path} (${bloot_core.format_bytes(it.size)})"
-                    } else {
-                        "$kt ${it.rel_path}"
-                    }
-                    v.text_box("sc_${i}", line, .Fill, .Hug, mono_st)
-                }
-            }
-            if pages > 1u64 {
-                let pg_lbl = "Page ${page + 1u64} of $pages (${items.len()} entries)"
-                if compact {
-                    v.col("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
-                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .PreviewPrevPage)
-                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .PreviewNextPage)
-                    })
-                } else {
-                    v.row("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .PreviewPrevPage)
-                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
-                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .PreviewNextPage)
-                    })
-                }
-            }
-        } else {
-            let items = bloot_core.filtered_scan_skipped(st)
-            let pages = bloot_core.total_pages(items.len(), bloot_core.PREVIEW_PAGE_SIZE)
-            let page = if st.preview_page >= pages { pages - 1u64 } else { st.preview_page }
-            let start = page * bloot_core.PREVIEW_PAGE_SIZE
-            let end = if start + bloot_core.PREVIEW_PAGE_SIZE < items.len() { start + bloot_core.PREVIEW_PAGE_SIZE } else { items.len() }
-            if items.is_empty() {
-                v.text_box("skip_empty", "No skipped files.", .Fill, .Hug, meta_st)
-            } else {
-                for i in start..end {
-                    let it = items[i]
-                    v.text_box("sk_${i}", "[SKIP: ${it.reason}] ${it.rel_path}", .Fill, .Hug, mono_st)
-                }
-            }
-            if pages > 1u64 {
-                let pg_lbl = "Page ${page + 1u64} of $pages (${items.len()} skipped)"
-                if compact {
-                    v.col("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
-                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
-                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .PreviewPrevPage)
-                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .PreviewNextPage)
-                    })
-                } else {
-                    v.row("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
-                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .PreviewPrevPage)
-                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
-                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .PreviewNextPage)
-                    })
-                }
-            }
-        }
-    })
-}
-
-priv fn draw_backup_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    draw_backup_browser_card(st, compact, scale, pal, mut v)
-    draw_backup_rules_card(st, compact, scale, pal, mut v)
-    draw_backup_preview_card(st, compact, scale, pal, mut v)
-
-    bloot_card(mut v, "backup_card", "Encrypt & Write Backup", "Set destination directory and passphrase, then write the encrypted archive atomically.", scale, pal, |mut v| {
-        bloot_text_field(mut v, FieldConfig {
-            key: "out_dir_field"
-            label: "Backup Output Directory"
-            value: st.backup_out_dir.clone()
-            helper: "Default USB path: /media/BLOOT_DATA/bloot (or any local folder such as /tmp/bloot-test)"
-            scale: scale
-        }, pal, |move next| .SetBackupOutDir { text: move next })
-
-        let (pass_ok, pass_msg) = bloot_core.passphrase_validation(st)
-        bloot_text_field(mut v, FieldConfig {
-            key: "pass_field"
-            label: "Backup Passphrase"
-            value: st.passphrase.clone()
-            helper: ""
-            scale: scale
-        }, pal, |move next| .SetPassphrase { text: move next })
-        bloot_text_field(mut v, FieldConfig {
-            key: "pass_confirm_field"
-            label: "Confirm Passphrase"
-            value: st.passphrase_confirm.clone()
-            helper: pass_msg
-            helper_tone: if pass_ok { .Ok } else { .Warn }
-            scale: scale
-        }, pal, |move next| .SetPassphraseConfirm { text: move next })
-
-        if st.backup_running || st.backup_done {
-            let pct_f = st.backup_progress_pct.to_f32() / 100.0
-            bloot_progress(mut v, "run_prog", pct_f, .Ok, pal)
-            let shown = bloot_core.truncate_middle(st.backup_progress_path, 48u64)
-            let p_st = v.style(ui.Style {
-                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
-                color: .Some(pal.text_muted)
-            })
-            v.text_box("run_path", "${st.backup_progress_pct}% - $shown", .Fill, .Hug, p_st)
-        }
-
-        let can_run = bloot_core.can_start_backup(st)
-        let cipher_lbl = match st.cipher {
-            .Gpg => "Cipher: GPG AES-256"
-            .Age => "Cipher: age"
-        }
-        if compact {
-            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                bloot_button(mut v, "cipher", cipher_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleCipher)
-                bloot_button(mut v, "start_backup", "Start Backup", BtnSpec { variant: .Primary, disabled: !can_run, fill: true, scale: scale }, pal, .StartBackup)
-                if st.backup_running {
-                    bloot_button(mut v, "cancel_backup", "Cancel", BtnSpec { variant: .Danger, fill: true, scale: scale }, pal, .CancelBackup)
-                }
-            })
-        } else {
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "cipher", cipher_lbl, BtnSpec { variant: .Secondary, scale: scale }, pal, .ToggleCipher)
-                bloot_button(mut v, "start_backup", "Start Backup", BtnSpec { variant: .Primary, disabled: !can_run, scale: scale }, pal, .StartBackup)
-                if st.backup_running {
-                    bloot_button(mut v, "cancel_backup", "Cancel", BtnSpec { variant: .Danger, scale: scale }, pal, .CancelBackup)
-                }
-            })
-        }
-    })
-}
-
-priv fn draw_iso_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "iso_card", "Step 3: Add Bootable Linux ISO", "Inspect the ISO for loopback.cfg or a verified distro profile before writing.", scale, pal, |mut v| {
-        bloot_text_field(mut v, FieldConfig {
-            key: "iso_path_field"
-            label: "ISO File Path"
-            value: st.iso_path.clone()
-            helper: "Remaining USB space: ${bloot_core.format_bytes(bloot_core.usb_remaining_after_backup(st))}"
-            scale: scale
-        }, pal, |move next| .SetIsoPath { text: move next })
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "iso_sha_field"
-            label: "Expected SHA-256 (Optional)"
-            value: st.iso_expected_sha256.clone()
-            helper: "Paste the official distro checksum to verify before copying."
-            scale: scale
-        }, pal, |move next| .SetIsoSha256 { text: move next })
-
-        match st.iso_status {
-            .Empty => bloot_alert(mut v, "iso_state", "[INFO] NOT INSPECTED", "Click Inspect ISO to verify the boot profile and checksum.", .Info, scale, pal)
-            .Supported { profile_label, iso_name, size_bytes, .. } => {
-                bloot_alert(mut v, "iso_state", "[OK] SUPPORTED ISO", "$iso_name (${bloot_core.format_bytes(size_bytes)}) - $profile_label", .Ok, scale, pal)
-            }
-            .Unsupported { reason } => {
-                bloot_alert(mut v, "iso_state", "[STOP] UNSUPPORTED ISO", reason, .Danger, scale, pal)
-            }
-            .ShaMismatch { expected, actual } => {
-                bloot_alert(mut v, "iso_state", "[STOP] CHECKSUM MISMATCH", "Expected $expected but got $actual", .Danger, scale, pal)
-            }
-        }
-
-        let can_copy = bloot_core.can_add_iso(st)
-        if compact {
-            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                bloot_button(mut v, "inspect_iso", "Inspect ISO", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .InspectIso)
-                bloot_button(mut v, "add_iso", "Add ISO to USB", BtnSpec { variant: .Primary, disabled: !can_copy, fill: true, scale: scale }, pal, .ApplyAddIso)
-            })
-        } else {
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "inspect_iso", "Inspect ISO", BtnSpec { variant: .Secondary, scale: scale }, pal, .InspectIso)
-                bloot_button(mut v, "add_iso", "Add ISO to USB", BtnSpec { variant: .Primary, disabled: !can_copy, scale: scale }, pal, .ApplyAddIso)
-            })
-        }
-    })
-}
-
-priv fn draw_verify_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "verify_card", "Step 4: Replug & Verify Physical USB", "Verify from physical flash rather than Linux page cache before wiping your current OS.", scale, pal, |mut v| {
-        bloot_alert(mut v, "replug_banner", "[ACTION] REPLUG USB FIRST", "Unmount and physically unplug the USB stick for 5 seconds, plug it back in, then run verification.", .Warn, scale, pal)
-
-        let (m_lbl, m_tone) = verify_status_badge(st.verify_manifest)
-        let (i_lbl, i_tone) = verify_status_badge(st.verify_iso)
-        let (g_lbl, g_tone) = verify_status_badge(st.verify_grub)
-
-        let row_txt_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_REGULAR)
-            color: .Some(pal.text)
-        })
-        v.col("chk_1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            bloot_badge(mut v, "b", m_lbl, m_tone, scale, pal)
-            v.text_box("t", "Decrypt backup archive and verify every SHA-256 entry in manifest.txt", .Fill, .Hug, row_txt_st)
-        })
-        v.col("chk_2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            bloot_badge(mut v, "b", i_lbl, i_tone, scale, pal)
-            v.text_box("t", "Verify ISO checksum on BLOOT_DATA", .Fill, .Hug, row_txt_st)
-        })
-        v.col("chk_3", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-            bloot_badge(mut v, "b", g_lbl, g_tone, scale, pal)
-            v.text_box("t", "Validate grub.cfg syntax with grub-script-check", .Fill, .Hug, row_txt_st)
-        })
-
-        bloot_alert(mut v, "reminder_321", "[3-2-1 REMINDER]", "Keep one encrypted copy of backup.tar.zst.gpg and manifest.txt off this USB (phone, external drive, or cloud) before wiping your internal disk.", .Info, scale, pal)
-
-        bloot_button(mut v, "run_verify", "Run Full Verification", BtnSpec { variant: .Primary, fill: compact, scale: scale }, pal, .RunVerify)
-    })
-}
-
-priv fn draw_restore_screen(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "restore_card", "Restore Backup to Fresh OS", "Run a mandatory Dry-Run Preview to inspect conflicts and .ssh permission hardening before restoring.", scale, pal, |mut v| {
-        bloot_text_field(mut v, FieldConfig {
-            key: "rest_backup_field"
-            label: "Detected Backup Directory"
-            value: st.restore_backup_path.clone()
-            helper: "Expected: BLOOT_DATA/bloot containing backup.tar.zst.gpg and manifest.txt"
-            scale: scale
-        }, pal, |move next| .SetRestoreBackupPath { text: move next })
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "rest_target_field"
-            label: "Target Home Directory"
-            value: st.restore_target_home.clone()
-            helper: "Existing conflicting files are safely moved to ~/bloodboot-replaced/<timestamp>/"
-            scale: scale
-        }, pal, |move next| .SetRestoreTargetHome { text: move next })
-
-        bloot_text_field(mut v, FieldConfig {
-            key: "rest_pass_field"
-            label: "Backup Passphrase"
-            value: st.restore_passphrase.clone()
-            helper: ""
-            scale: scale
-        }, pal, |move next| .SetRestorePassphrase { text: move next })
-
-        if st.restore_preview_done {
-            bloot_alert(
+priv fn draw_iso_card(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    let (badge_lbl, badge_tone, badge_ic, hero_ic, hero_tone, l1, l2, btn_lbl, btn_var) = match app.iso_status {
+        .Empty => (
+            "Optional",
+            Tone.Neutral,
+            Option<IconKind>.None,
+            IconKind.Disc,
+            Tone.Neutral,
+            "No ISO image",
+            "Pick .iso file",
+            "Select ISO",
+            BtnVariant.Primary,
+        )
+        .Supported { profile_label, iso_name, size_bytes, .. } => (
+            if app.iso_added { "Written" } else { "Verified" },
+            Tone.Ok,
+            Option<IconKind>.Some(.Check),
+            IconKind.Disc,
+            Tone.Ok,
+            bloot_core.truncate_middle(iso_name, 26u64),
+            "${bloot_core.format_bytes(size_bytes)} - ${short_iso_profile(profile_label)}",
+            "Change ISO",
+            BtnVariant.Secondary,
+        )
+        .Unsupported { reason } => (
+            "Invalid",
+            Tone.Danger,
+            Option<IconKind>.Some(.Warn),
+            IconKind.Warn,
+            Tone.Danger,
+            "Unsupported ISO",
+            bloot_core.truncate_middle(reason, 24u64),
+            "Select ISO",
+            BtnVariant.Secondary,
+        )
+        .ShaMismatch { .. } => (
+            "Mismatch",
+            Tone.Danger,
+            Option<IconKind>.Some(.Warn),
+            IconKind.Warn,
+            Tone.Danger,
+            "SHA-256 mismatch",
+            "Check file hash",
+            "Select ISO",
+            BtnVariant.Secondary,
+        )
+    }
+    let highlight = app.iso_status is .Empty
+    let is_iso_busy = st.busy && (st.busy_kind is .Iso)
+    let badge_lbl_shown = if is_iso_busy { "Working" } else { badge_lbl }
+    let badge_tone_shown = if is_iso_busy { Tone.Accent } else { badge_tone }
+    draw_stage_card_shell(
+        mut v,
+        "card_iso",
+        "01",
+        .Iso,
+        badge_lbl_shown,
+        badge_tone_shown,
+        if is_iso_busy { Option<IconKind>.None } else { badge_ic },
+        hero_ic,
+        hero_tone,
+        "Linux ISO",
+        l1,
+        l2,
+        highlight,
+        compact,
+        scale,
+        pal,
+    ) { mut v =>
+        v.row("act", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            bloot_button(
                 mut v,
-                "preview_summary",
-                "[OK] DRY-RUN PREVIEW COMPLETE",
-                "New files: ${st.restore_new_count}  |  Conflicts moved to ~/bloodboot-replaced: ${st.restore_conflict_count}  |  .ssh hardenings: ${st.restore_ssh_count}",
-                .Ok,
+                "pick_iso",
+                btn_lbl,
+                BtnSpec { variant: btn_var, disabled: st.busy, fill: true, icon: .Some(.Disc), scale: scale },
+                pal,
+                .BrowseNative { target: .IsoFile },
+            )
+            bloot_icon_btn(mut v, "iso_opts", "ISO options", .Sliders, scale, pal, .OpenSheet { sheet: .IsoDetails })
+        }
+    }
+}
+
+priv fn draw_files_card(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    let inc_n = app.include_paths.len()
+    let (pass_ok, _) = bloot_core.passphrase_validation(app)
+    let bytes = if app.backup_done { app.backup_bytes } else { bloot_core.selected_backup_bytes(app) }
+    let cipher_s = match app.cipher { .Gpg => "GPG", .Age => "age" }
+    let dest_tag = if app.backup_out_dir_custom { "Custom" } else { "USB" }
+
+    let (badge_lbl, badge_tone, badge_ic, hero_ic, hero_tone, l1, l2, btn_lbl) = if app.backup_done {
+        (
+            "Saved",
+            Tone.Ok,
+            Option<IconKind>.Some(.Check),
+            IconKind.Shield,
+            Tone.Ok,
+            "${app.backup_files} files",
+            "${bloot_core.format_bytes(bytes)} - $cipher_s - $dest_tag",
+            "Edit Files",
+        )
+    } else if inc_n == 0u64 {
+        (
+            "Optional",
+            Tone.Neutral,
+            Option<IconKind>.None,
+            IconKind.Folder,
+            Tone.Neutral,
+            "No files picked",
+            "Auto-saves to USB",
+            "Choose Files",
+        )
+    } else if pass_ok {
+        (
+            "Locked",
+            Tone.Ok,
+            Option<IconKind>.Some(.Lock),
+            IconKind.Shield,
+            Tone.Accent,
+            "${inc_n} selected",
+            "${bloot_core.format_bytes(bytes)} - $cipher_s - $dest_tag",
+            "Edit Files",
+        )
+    } else {
+        (
+            "Set key",
+            Tone.Warn,
+            Option<IconKind>.Some(.Unlock),
+            IconKind.Folder,
+            Tone.Warn,
+            "${inc_n} selected",
+            "${bloot_core.format_bytes(bytes)} - No key",
+            "Choose Files",
+        )
+    }
+    let highlight = inc_n == 0u64 && (app.iso_status is .Supported { .. })
+    let is_files_busy = st.busy && (st.busy_kind is .Backup)
+    draw_stage_card_shell(
+        mut v,
+        "card_files",
+        "02",
+        .Files,
+        if is_files_busy { "Encrypting" } else { badge_lbl },
+        if is_files_busy { Tone.Accent } else { badge_tone },
+        if is_files_busy { Option<IconKind>.None } else { badge_ic },
+        hero_ic,
+        hero_tone,
+        "My Files",
+        l1,
+        l2,
+        highlight,
+        compact,
+        scale,
+        pal,
+    ) { mut v =>
+        bloot_button(
+            mut v,
+            "open_files",
+            btn_lbl,
+            BtnSpec { variant: .Secondary, disabled: st.busy, fill: true, icon: .Some(.Folder), scale: scale },
+            pal,
+            .OpenSheet { sheet: .FilesPicker },
+        )
+    }
+}
+
+priv fn draw_usb_card(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    let has_usb = bloot_core.selected_device_is_eligible(app)
+    let elig_n = eligible_usb_count(app)
+
+    let (badge_lbl, badge_tone, badge_ic, hero_tone, l1, l2, btn_lbl, btn_var) = if app.usb_prepared && has_usb {
+        (
+            "Bloot Ready",
+            Tone.Ok,
+            Option<IconKind>.Some(.Check),
+            Tone.Ok,
+            bloot_core.truncate_middle(selected_device_model(app), 26u64),
+            "${app.selected_device_path} - ${bloot_core.format_bytes(selected_device_size(app))}",
+            "Change USB",
+            BtnVariant.Secondary,
+        )
+    } else if has_usb {
+        (
+            "Will Format",
+            Tone.Warn,
+            Option<IconKind>.Some(.Warn),
+            Tone.Warn,
+            bloot_core.truncate_middle(selected_device_model(app), 26u64),
+            "${app.selected_device_path} - Erases USB",
+            "Change USB",
+            BtnVariant.Secondary,
+        )
+    } else if elig_n > 0u64 {
+        (
+            "${elig_n} found",
+            Tone.Accent,
+            Option<IconKind>.None,
+            Tone.Accent,
+            "${elig_n} USB ready",
+            "Pick target stick",
+            "Select USB",
+            BtnVariant.Primary,
+        )
+    } else {
+        (
+            "None",
+            Tone.Warn,
+            Option<IconKind>.Some(.Warn),
+            Tone.Warn,
+            "No USB found",
+            "Plug in USB (>=2 GiB)",
+            "Select USB",
+            BtnVariant.Secondary,
+        )
+    }
+
+    let is_usb_busy = st.busy && (st.busy_kind is .FormatUsb)
+    draw_stage_card_shell(
+        mut v,
+        "card_usb",
+        "03",
+        .Usb,
+        if is_usb_busy { "Formatting" } else { badge_lbl },
+        if is_usb_busy { Tone.Accent } else { badge_tone },
+        if is_usb_busy { Option<IconKind>.None } else { badge_ic },
+        .Usb,
+        if is_usb_busy { Tone.Accent } else { hero_tone },
+        "USB Drive",
+        l1,
+        if is_usb_busy { "Partitioning & formatting..." } else { l2 },
+        !has_usb && elig_n > 0u64,
+        compact,
+        scale,
+        pal,
+    ) { mut v =>
+        v.row("act", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            bloot_button(
+                mut v,
+                "open_drives",
+                btn_lbl,
+                BtnSpec { variant: btn_var, disabled: st.busy, fill: true, icon: .Some(.Usb), scale: scale },
+                pal,
+                .OpenSheet { sheet: .DrivePicker },
+            )
+            bloot_icon_btn(mut v, "refresh_usb", "Refresh drives", .Refresh, scale, pal, .Core { msg: .RefreshDevices })
+        }
+    }
+}
+
+priv fn draw_prepare_stage(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    if compact {
+        let sc_st = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+        v.scroll("stage_scroll", ui.Box { style: sc_st, w: .Fill, h: .Fill }) { mut v =>
+            v.col("cards", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                draw_iso_card(st, true, scale, pal, mut v)
+                draw_files_card(st, true, scale, pal, mut v)
+                draw_usb_card(st, true, scale, pal, mut v)
+            }
+        }
+        return
+    }
+
+    let stage_st = v.style(ui.Style { pad: ui.Insets.xy(22.0, 20.0) })
+    let cols: [ui.GridTrack; 5] = [
+        .Fr { n: 1.0 },
+        .Fixed { pt: 22.0 },
+        .Fr { n: 1.0 },
+        .Fixed { pt: 22.0 },
+        .Fr { n: 1.0 },
+    ]
+    v.grid("hub_grid", ui.Box { style: stage_st, w: .Fill, h: .Fill }, cols) { mut v =>
+        draw_iso_card(st, false, scale, pal, mut v)
+        v.col("chev_1", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            draw_icon(mut v, "c", .ChevronRight, 16.0, 1.8, pal.text_faint)
+        }
+        draw_files_card(st, false, scale, pal, mut v)
+        v.col("chev_2", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            draw_icon(mut v, "c", .ChevronRight, 16.0, 1.8, pal.text_faint)
+        }
+        draw_usb_card(st, false, scale, pal, mut v)
+    }
+}
+
+priv fn draw_restore_card(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    let card_st = v.style(ui.Style {
+        bg: .Some(pal.surface)
+        border_w: 1.0
+        border: .Some(pal.border_strong)
+        radius: RADIUS_CARD
+        corners: .Squircle
+        shadow_blur: if pal.is_dark { 0.0 } else { 14.0 }
+        shadow_dy: if pal.is_dark { 0.0 } else { 4.0 }
+        shadow_alpha: if pal.is_dark { 0.0 } else { 0.06 }
+        pad: ui.Insets.all(18.0)
+    })
+    v.col("restore_card", ui.Box { style: card_st, w: .Fill, max_w: 640.0, h: .Hug, gap: 11.0 }) { mut v =>
+        // Card header: title + USB auto-detect badge + (i) info button
+        v.row("r_hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let rt_st = v.style(ui.Style {
+                font: sans_font(font_pt(14.5, scale), FACE_SANS_SEMI)
+                color: .Some(pal.text)
+            })
+            v.text("t", "Restore Encrypted Backup", rt_st)
+            v.row("r_hr", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if app.restore_usb_detected && !app.restore_backup_path_custom {
+                    bloot_pill(mut v, "usb_det", "USB detected", .Ok, .Some(.Usb), scale, pal)
+                }
+                bloot_info_btn(mut v, "info", "About Safe Restore", InfoBtnSpec { scale: scale }, pal, .OpenSheet { sheet: .InfoSheet { topic: .Restore } })
+            }
+        }
+
+        // Row 1: Backup directory + native Browse
+        v.row("r_bkp", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            bloot_field(mut v, FieldConfig {
+                key: "rest_backup_field"
+                label: "Backup Folder"
+                value: app.restore_backup_path.clone()
+                placeholder: "/media/BLOOT_DATA/bloot"
+                scale: scale
+            }, pal) { move next => .Core { msg: .SetRestoreBackupPath { text: move next } } }
+            bloot_button(mut v, "pick_bkp", "Browse", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .RestoreBackupDir })
+        }
+
+        // Row 2: Target home + native Browse
+        v.row("r_home", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            bloot_field(mut v, FieldConfig {
+                key: "rest_target_field"
+                label: "Restore To"
+                value: app.restore_target_home.clone()
+                placeholder: "/home/you"
+                scale: scale
+            }, pal) { move next => .Core { msg: .SetRestoreTargetHome { text: move next } } }
+            bloot_button(mut v, "pick_home", "Browse", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .RestoreTargetHome })
+        }
+
+        // Row 3: Passphrase
+        bloot_field(mut v, FieldConfig {
+            key: "rest_pass_field"
+            label: "Passphrase"
+            value: app.restore_passphrase.clone()
+            placeholder: "Enter passphrase"
+            scale: scale
+        }, pal) { move next => .Core { msg: .SetRestorePassphrase { text: move next } } }
+
+        // Compact recessed dry-run preview well
+        let well_st = v.style(ui.Style {
+            bg: .Some(pal.recessed)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: RADIUS_CTRL
+            corners: .Squircle
+            pad: ui.Insets.all(10.0)
+        })
+        v.col("prev_well", ui.Box { style: well_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            if app.restore_preview_done {
+                v.row("pills", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    bloot_pill(mut v, "p_new", "+${app.restore_new_count} new", .Ok, .Some(.Check), scale, pal)
+                    bloot_pill(mut v, "p_conf", "${app.restore_conflict_count} conflicts", .Warn, .Some(.Warn), scale, pal)
+                    bloot_pill(mut v, "p_ssh", "${app.restore_ssh_count} ssh", .Info, .Some(.Lock), scale, pal)
+                }
+                let row_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                    color: .Some(pal.text_muted)
+                })
+                let lim = if app.restore_preview_rows.len() < 3u64 { app.restore_preview_rows.len() } else { 3u64 }
+                for i in 0u64..lim {
+                    let r = app.restore_preview_rows[i]
+                    let shown = bloot_core.truncate_middle(r.rel_path, 48u64)
+                    v.text_box("pr_${i}", "${r.action_tag}  $shown", .Fill, .Hug, row_st)
+                }
+            } else {
+                let hint_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+                    color: .Some(pal.text_muted)
+                })
+                v.text_box("hint", "Non-destructive: Preview first. Conflicts move safely to ~/bloodboot-replaced.", .Fill, .Hug, hint_st)
+            }
+        }
+    }
+}
+
+priv fn draw_restore_stage(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let pad = if compact { ui.Insets.all(14.0) } else { ui.Insets.xy(24.0, 18.0) }
+    let sc_st = v.style(ui.Style { pad: pad })
+    if compact {
+        v.scroll("restore_scroll", ui.Box { style: sc_st, w: .Fill, h: .Fill }) { mut v =>
+            v.col("restore_wrap", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                draw_restore_card(st, scale, pal, mut v)
+            }
+        }
+    } else {
+        v.col("restore_wrap", ui.Box { style: sc_st, w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            draw_restore_card(st, scale, pal, mut v)
+        }
+    }
+}
+
+priv fn draw_bottom_dock(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let line_st = v.style(ui.Style { bg: .Some(pal.border) })
+    v.rect("dock_line", ui.Box { style: line_st, w: .Fill, h: .Fixed { pt: 1.0 } })
+
+    let dock_st = v.style(ui.Style {
+        bg: .Some(pal.dock_bg)
+        pad: ui.Insets.xy(20.0, 10.0)
+    })
+    let dock_h: ui.Sizing = if compact { .Hug } else { .Fixed { pt: 64.0 } }
+
+    if compact {
+        v.col("dock", ui.Box { style: dock_st, w: .Fill, h: dock_h, gap: 8.0 }) { mut v =>
+            draw_dock_status(st, scale, pal, mut v)
+            draw_dock_actions(st, true, scale, pal, mut v)
+        }
+    } else {
+        v.row("dock", ui.Box { style: dock_st, w: .Fill, h: dock_h, gap: 16.0, align: .Center }) { mut v =>
+            draw_dock_status(st, scale, pal, mut v)
+            draw_dock_actions(st, false, scale, pal, mut v)
+        }
+    }
+}
+
+priv fn draw_inline_busy_banner(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    if !st.busy {
+        return
+    }
+    let st_box = v.style(ui.Style {
+        bg: .Some(pal.info_soft_bg)
+        radius: RADIUS_CTRL
+        corners: .Squircle
+        pad: ui.Insets.xy(11.0, 8.0)
+    })
+    v.col("busy_box", ui.Box { style: st_box, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        v.row("busy_top", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("busy_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                draw_spinner(
+                    mut v,
+                    "spin",
+                    SpinnerSpec { box_pt: 15.0 * scale, phase: st.spinner_phase, reduced_motion: st.app.reduced_motion },
+                    pal.border_strong,
+                    pal.info_soft_fg,
+                )
+                let lbl_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_MED)
+                    color: .Some(pal.info_soft_fg)
+                })
+                let lbl = if st.busy_label.is_empty() { "Working..." } else { st.busy_label.clone() }
+                v.text_box("lbl", lbl, .Fill, .Hug, lbl_st)
+            }
+            if !st.busy_indeterminate {
+                let pct_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_SEMI)
+                    color: .Some(pal.info_soft_fg)
+                })
+                v.text("pct", "${st.busy_pct}%", pct_st)
+            }
+        }
+        bloot_busy_bar(
+            mut v,
+            "sheet_busy_bar",
+            BusyBarSpec {
+                pct: st.busy_pct
+                indeterminate: st.busy_indeterminate
+                phase: st.spinner_phase
+                reduced_motion: st.app.reduced_motion
+                tone: .Info
+            },
+            pal,
+        )
+    }
+}
+
+priv fn draw_dock_status(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    v.col("dock_l", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+        if st.busy {
+            v.row("busy_meta", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("busy_l", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                    draw_spinner(
+                        mut v,
+                        "spin",
+                        SpinnerSpec { box_pt: 15.0 * scale, phase: st.spinner_phase, reduced_motion: app.reduced_motion },
+                        pal.border_strong,
+                        pal.accent,
+                    )
+                    let l_st = v.style(ui.Style {
+                        font: mono_font(font_pt(11.5, scale), FACE_MONO_MED)
+                        color: .Some(pal.text)
+                    })
+                    let lbl = if st.busy_label.is_empty() { "Working..." } else { bloot_core.truncate_middle(st.busy_label, 58u64) }
+                    v.text_box("l", lbl, .Fill, .Hug, l_st)
+                }
+                let r_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_SEMI)
+                    color: .Some(pal.accent_soft_fg)
+                })
+                let pct_txt = if st.busy_indeterminate { "Working..." } else { "${st.busy_pct}%" }
+                v.text("r", pct_txt, r_st)
+            }
+            bloot_busy_bar(
+                mut v,
+                "busy_bar",
+                BusyBarSpec {
+                    pct: st.busy_pct
+                    indeterminate: st.busy_indeterminate
+                    phase: st.spinner_phase
+                    reduced_motion: app.reduced_motion
+                    tone: .Accent
+                },
+                pal,
+            )
+        } else if !app.error_msg.is_empty() {
+            v.row("err_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                bloot_pill(mut v, "tag", "Error", .Danger, .Some(.Warn), scale, pal)
+                let err_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                    color: .Some(pal.danger_soft_fg)
+                })
+                v.text_box("msg", bloot_core.truncate_middle(app.error_msg, 96u64), .Fill, .Hug, err_st)
+                bloot_icon_btn(mut v, "dismiss", "Dismiss", .Close, scale, pal, .DismissBanner)
+            }
+        } else if st.portal_active {
+            v.row("portal_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                bloot_pill(mut v, "tag", "Files", .Info, .Some(.Folder), scale, pal)
+                let msg_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+                    color: .Some(pal.text_muted)
+                })
+                v.text_box("msg", "Select in system file picker...", .Fill, .Hug, msg_st)
+            }
+        } else if app.mode is .Prepare {
+            let planned = total_planned_bytes(app)
+            let ratio = if app.backup_running {
+                app.backup_progress_pct.to_f32() / 100.0
+            } else {
+                planned_space_ratio(app)
+            }
+            let bar_tone = if app.backup_running || app.verified_done {
+                Tone.Ok
+            } else if ratio > 0.95 {
+                Tone.Danger
+            } else if ratio > 0.80 {
+                Tone.Warn
+            } else {
+                Tone.Accent
+            }
+            let will_format = bloot_core.selected_device_is_eligible(app) && !app.usb_prepared
+            let left_txt = if app.backup_running {
+                "Encrypting ${app.backup_progress_pct}%"
+            } else if !app.notice.is_empty() {
+                bloot_core.truncate_middle(app.notice, 64u64)
+            } else if will_format {
+                "Format erases ${app.selected_device_path} (${bloot_core.format_bytes(selected_device_size(app))})"
+            } else if app.usb_free_bytes > 0u64 {
+                "USB space"
+            } else {
+                "Select ISO, files, and USB"
+            }
+            let right_txt = if app.usb_free_bytes > 0u64 {
+                "${bloot_core.format_bytes(planned)} / ${bloot_core.format_bytes(app.usb_free_bytes)}"
+            } else {
+                bloot_core.format_bytes(planned)
+            }
+            v.row("meta", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+                let l_col = if will_format && app.notice.is_empty() && !app.backup_running { pal.warn_soft_fg } else { pal.text_muted }
+                let l_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+                    color: .Some(l_col)
+                })
+                let r_st = v.style(ui.Style {
+                    font: mono_font(font_pt(11.5, scale), FACE_MONO_MED)
+                    color: .Some(pal.text)
+                })
+                v.text("l", left_txt, l_st)
+                v.text("r", right_txt, r_st)
+            }
+            bloot_progress(mut v, "space_bar", ratio, bar_tone, app.reduced_motion, pal)
+        } else {
+            let txt = if !app.notice.is_empty() {
+                bloot_core.truncate_middle(app.notice, 72u64)
+            } else if app.restore_applied {
+                "Restore complete"
+            } else {
+                "Safe restore - existing files are preserved"
+            }
+            let st_t = v.style(ui.Style {
+                font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+                color: .Some(if app.restore_applied { pal.ok_soft_fg } else { pal.text_muted })
+            })
+            v.text_box("msg", txt, .Fill, .Hug, st_t)
+        }
+    }
+}
+
+priv fn busy_button_label(kind: BusyKind) -> str {
+    match kind {
+        .FormatUsb => "Formatting..."
+        .Backup => "Backing up..."
+        .Iso => "Copying ISO..."
+        .Verify => "Verifying..."
+        .Restore => "Restoring..."
+        .Scan => "Scanning..."
+        .None => "Working..."
+    }
+}
+
+priv fn draw_dock_actions(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    if st.busy {
+        bloot_button(
+            mut v,
+            "smart_cta",
+            busy_button_label(st.busy_kind),
+            BtnSpec { variant: .Secondary, disabled: true, fill: compact, scale: scale },
+            pal,
+            .TickJob,
+        )
+        return
+    }
+    if app.mode is .Prepare {
+        let (lbl, variant, icon, disabled) = smart_cta(st)
+        bloot_button(
+            mut v,
+            "smart_cta",
+            lbl,
+            BtnSpec { variant: variant, disabled: disabled, fill: compact, icon: .Some(icon), scale: scale },
+            pal,
+            .SmartNext,
+        )
+    } else {
+        let can_apply = bloot_core.can_apply_restore(app)
+        v.row("rest_acts", ui.Box { w: if compact { .Fill } else { .Hug }, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            bloot_button(
+                mut v,
+                "run_preview",
+                "Preview",
+                BtnSpec { variant: if !can_apply { .Primary } else { .Secondary }, fill: compact, icon: .Some(.Shield), scale: scale },
+                pal,
+                .Core { msg: .RunRestorePreview },
+            )
+            bloot_button(
+                mut v,
+                "run_apply",
+                "Restore",
+                BtnSpec { variant: if can_apply { .Primary } else { .Secondary }, disabled: !can_apply, fill: compact, icon: .Some(.Restore), scale: scale },
+                pal,
+                .Core { msg: .RunRestoreApply },
+            )
+        }
+    }
+}
+
+priv fn draw_drive_picker_sheet(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    bloot_sheet_frame(
+        mut v,
+        "drive_sheet",
+        "Select USB Drive",
+        SheetSpec { max_w: 540.0, max_h: 440.0, info_active: st.sheet_help_open, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .Some(.ToggleSheetHelp),
+        .CloseSheet,
+    ) { mut v =>
+        draw_inline_busy_banner(st, scale, pal, mut v)
+        if st.sheet_help_open {
+            bloot_callout(
+                mut v,
+                "help_box",
+                .Info,
+                "Select a removable USB (>= 2 GiB). Internal/OS drives are locked. Sticks already holding BLOOT_EFI + BLOOT_DATA skip formatting automatically.",
+                .Info,
                 scale,
                 pal,
             )
-            let row_st = v.style(ui.Style {
-                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
-                color: .Some(pal.text)
-            })
-            let lim = if st.restore_preview_rows.len() < 6u64 { st.restore_preview_rows.len() } else { 6u64 }
-            for i in 0u64..lim {
-                let r = st.restore_preview_rows[i]
-                let shown = bloot_core.truncate_middle(r.rel_path, 42u64)
-                v.text_box("prow_${i}", "[${r.action_tag}] $shown", .Fill, .Hug, row_st)
+        }
+        v.scroll("list", ui.Box { w: .Fill, h: .Hug, max_h: if st.sheet_help_open { 230.0 } else { 290.0 }, gap: 8.0 }) { mut v =>
+            if app.devices.is_empty() {
+                let empty_st = v.style(ui.Style {
+                    font: mono_font(font_pt(12.0, scale), FACE_MONO_REG)
+                    color: .Some(pal.text_muted)
+                })
+                v.text_box("empty", "No removable USB drives detected.", .Fill, .Hug, empty_st)
+            } else {
+                for i in 0u64..app.devices.len() {
+                    let cand = app.devices[i]
+                    let size_s = bloot_core.format_bytes(cand.device.size)
+                    let model = if cand.device.model.is_empty() { cand.device.name.clone() } else { cand.device.model.clone() }
+                    let key = "dev_${i}"
+                    if cand.eligible {
+                        let sel = app.selected_device_path == cand.device.path
+                        let pinfo = bloot_core.inspect_bloot_usb_partitions(cand.device)
+                        let bloot_ok = bloot_core.is_bloot_formatted(pinfo)
+                        let existing = bloot_core.format_existing_labels(pinfo.existing_labels)
+                        let sub_txt = if existing.is_empty() {
+                            "${cand.device.path}  -  $size_s"
+                        } else {
+                            "${cand.device.path}  -  $size_s  (${bloot_core.truncate_middle(existing, 22u64)})"
+                        }
+                        let row_bg = if sel { pal.accent_soft_bg } else { pal.surface_alt }
+                        let row_fg = if sel { pal.accent_soft_fg } else { pal.text }
+                        let row_sub = if sel { pal.accent_soft_fg } else { pal.text_muted }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(row_bg)
+                            hover_bg: .Some(ui.Color.over_srgb(row_bg, row_fg, 0.07))
+                            pressed_bg: .Some(ui.Color.over_srgb(row_bg, row_fg, 0.14))
+                            border_w: 1.0
+                            border: .Some(if sel { pal.accent } else { pal.border_strong })
+                            radius: RADIUS_CTRL
+                            corners: .Squircle
+                            pad: ui.Insets.xy(12.0, 10.0)
+                        })
+                        v.row(key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.on_click(.PickDriveAndClose { path: cand.device.path.clone() })
+                            v.describe(0u8, "Select ${cand.device.name}")
+                            draw_icon(mut v, "ic", .Usb, 18.0 * scale, 1.9, row_fg)
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                let t_st = v.style(ui.Style {
+                                    font: sans_font(font_pt(13.0, scale), FACE_SANS_SEMI)
+                                    color: .Some(row_fg)
+                                })
+                                let m_st = v.style(ui.Style {
+                                    font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                                    color: .Some(row_sub)
+                                })
+                                v.text_box("n", bloot_core.truncate_middle(model, 36u64), .Fill, .Hug, t_st)
+                                v.text_box("m", sub_txt, .Fill, .Hug, m_st)
+                            }
+                            if bloot_ok {
+                                bloot_pill(mut v, "s", "Bloot Ready", .Ok, .Some(.Check), scale, pal)
+                            } else {
+                                bloot_pill(mut v, "s", "Will Format", .Warn, .Some(.Warn), scale, pal)
+                            }
+                        }
+                    } else {
+                        let reason = match cand.refusal {
+                            .Some(r) => bloot_core.refusal_short_label(r)
+                            .None => "Locked"
+                        }
+                        let lock_st = v.style(ui.Style {
+                            bg: .Some(pal.recessed)
+                            border_w: 1.0
+                            border: .Some(pal.border)
+                            radius: RADIUS_CTRL
+                            corners: .Squircle
+                            pad: ui.Insets.xy(12.0, 9.0)
+                        })
+                        v.row(key, ui.Box { style: lock_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                            v.describe(ui.DISABLED, "Protected ${cand.device.name}")
+                            draw_icon(mut v, "ic", .Lock, 16.0 * scale, 1.9, pal.text_faint)
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                                let t_st = v.style(ui.Style {
+                                    font: sans_font(font_pt(12.5, scale), FACE_SANS_MED)
+                                    color: .Some(pal.text_muted)
+                                })
+                                let m_st = v.style(ui.Style {
+                                    font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                                    color: .Some(pal.text_faint)
+                                })
+                                v.text_box("n", bloot_core.truncate_middle(model, 32u64), .Fill, .Hug, t_st)
+                                v.text_box("m", "${cand.device.path}  -  $size_s", .Fill, .Hug, m_st)
+                            }
+                            bloot_pill(mut v, "lk", reason, .Danger, .Some(.Lock), scale, pal)
+                        }
+                    }
+                }
             }
-        } else {
-            bloot_alert(mut v, "preview_req", "[REQUIRED] PREVIEW BEFORE RESTORE", "Restore Files to Home stays disabled until Dry-Run Preview completes.", .Warn, scale, pal)
         }
-
-        let can_apply = bloot_core.can_apply_restore(st)
-        if compact {
-            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                bloot_button(mut v, "run_preview", "Dry-Run Preview", BtnSpec { variant: .Primary, fill: true, scale: scale }, pal, .RunRestorePreview)
-                bloot_button(mut v, "run_apply", "Restore Files to Home", BtnSpec { variant: .Secondary, disabled: !can_apply, fill: true, scale: scale }, pal, .RunRestoreApply)
-            })
-        } else {
-            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                bloot_button(mut v, "run_preview", "Dry-Run Preview", BtnSpec { variant: .Primary, scale: scale }, pal, .RunRestorePreview)
-                bloot_button(mut v, "run_apply", "Restore Files to Home", BtnSpec { variant: .Secondary, disabled: !can_apply, scale: scale }, pal, .RunRestoreApply)
-            })
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            bloot_button(mut v, "refresh", "Refresh", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Refresh), scale: scale }, pal, .Core { msg: .RefreshDevices })
+            v.row("foot_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                if bloot_core.selected_device_is_eligible(app) && app.usb_prepared {
+                    bloot_button(mut v, "reformat", "Reformat...", BtnSpec { variant: .Ghost, compact: true, icon: .Some(.Warn), scale: scale }, pal, .Core { msg: .OpenEraseModal })
+                }
+                bloot_button(mut v, "done", "Done", BtnSpec { variant: .Primary, compact: true, scale: scale }, pal, .CloseSheet)
+            }
         }
-    })
+    }
 }
 
-priv fn draw_erase_modal(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    if !st.erase_modal_open {
+priv fn draw_files_picker_sheet(st: GuiState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    bloot_sheet_frame(
+        mut v,
+        "files_sheet",
+        "Backup Files & Encryption",
+        SheetSpec { max_w: 720.0, max_h: 476.0, info_active: st.sheet_help_open, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .Some(.ToggleSheetHelp),
+        .CloseSheet,
+    ) { mut v =>
+        draw_inline_busy_banner(st, scale, pal, mut v)
+        if st.sheet_help_open {
+            bloot_callout(
+                mut v,
+                "help_box",
+                .Info,
+                "Defaults: saves automatically to USB (BLOOT_DATA/bloot) using GPG passphrase encryption. Change Dest only for a separate local copy; backups overwrite atomically.",
+                .Info,
+                scale,
+                pal,
+            )
+        }
+        // Top toolbar: tabs + native folder pick
+        v.row("ftabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.row("t_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                bloot_button(mut v, "tab_browse", "Browse", BtnSpec { variant: if st.files_tab is .Browse { .Primary } else { .Ghost }, compact: true, scale: scale }, pal, .SetFilesTab { tab: .Browse })
+                bloot_button(mut v, "tab_rules", "Rules (${app.exclude_patterns.len()})", BtnSpec { variant: if st.files_tab is .Rules { .Primary } else { .Ghost }, compact: true, scale: scale }, pal, .SetFilesTab { tab: .Rules })
+                bloot_button(mut v, "tab_sum", "Files (${app.scan_entries.len()})", BtnSpec { variant: if st.files_tab is .Summary { .Primary } else { .Ghost }, compact: true, scale: scale }, pal, .SetFilesTab { tab: .Summary })
+            }
+            bloot_button(mut v, "pick_src", "Source", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .SourceHomeDir })
+        }
+
+        // Scrollable tab content (use Rounded corners on clipping scroll containers per SquircleClip rule).
+        let body_st = v.style(ui.Style {
+            bg: .Some(pal.recessed)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: RADIUS_CTRL
+            corners: .Rounded
+            pad: ui.Insets.all(10.0)
+        })
+        let body_h = if st.busy && st.sheet_help_open {
+            104.0
+        } else if st.busy || st.sheet_help_open {
+            142.0
+        } else {
+            190.0
+        }
+        v.scroll("fbody", ui.Box { style: body_st, w: .Fill, h: .Fixed { pt: body_h }, gap: 6.0 }) { mut v =>
+            match st.files_tab {
+                .Browse => {
+                    let crumb = if app.browser_dir.is_empty() {
+                        app.home_dir.clone()
+                    } else {
+                        "${app.home_dir}/${app.browser_dir}"
+                    }
+                    v.row("b_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        let at_root = app.browser_dir.is_empty()
+                        bloot_button(mut v, "up", "Up", BtnSpec { variant: .Secondary, disabled: at_root, compact: true, icon: .Some(.ArrowUp), scale: scale }, pal, .Core { msg: .BrowserUp })
+                        let c_st = v.style(ui.Style {
+                            font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                            color: .Some(pal.text_muted)
+                        })
+                        v.text_box("crumb", bloot_core.truncate_middle(crumb, 42u64), .Fill, .Hug, c_st)
+                        bloot_button(mut v, "hid", if app.browser_show_hidden { "Dotfiles: On" } else { "Dotfiles: Off" }, BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .ToggleShowHidden })
+                        bloot_button(mut v, "clr", "Clear", BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .ClearAllIncludes })
+                    }
+                    let visible = bloot_core.filtered_browser_entries(app)
+                    let pages = bloot_core.total_pages(visible.len(), bloot_core.BROWSER_PAGE_SIZE)
+                    let page = if app.browser_page >= pages { pages - 1u64 } else { app.browser_page }
+                    let start = page * bloot_core.BROWSER_PAGE_SIZE
+                    let end = if start + bloot_core.BROWSER_PAGE_SIZE < visible.len() { start + bloot_core.BROWSER_PAGE_SIZE } else { visible.len() }
+                    for i in start..end {
+                        let entry = visible[i]
+                        let sel = bloot_core.path_selection_state(app, entry.rel_path)
+                        let (rbg, rfg, rbd) = match sel {
+                            .Included => (pal.accent_soft_bg, pal.accent_soft_fg, pal.accent)
+                            .Partial => (pal.warn_soft_bg, pal.warn_soft_fg, pal.warn_soft_fg)
+                            .Excluded => (pal.danger_soft_bg, pal.danger_soft_fg, pal.danger_soft_fg)
+                            .NotSelected => (pal.surface, pal.text, pal.border)
+                        }
+                        let row_st = v.style(ui.Style {
+                            bg: .Some(rbg)
+                            hover_bg: .Some(ui.Color.over_srgb(rbg, rfg, 0.06))
+                            border_w: 1.0
+                            border: .Some(rbd)
+                            radius: RADIUS_PILL
+                            corners: .Squircle
+                            pad: ui.Insets.xy(10.0, 6.0)
+                        })
+                        let rk = "brow_${i}"
+                        v.row(rk, ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                            v.row("tog", ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                                v.on_click(.Core { msg: .TogglePath { rel_path: entry.rel_path.clone() } })
+                                v.describe_switch(sel is .Included)
+                                let ic = if entry.kind is .Dir { IconKind.Folder } else { IconKind.File }
+                                draw_icon(mut v, "ic", if sel is .Included { .Check } else { ic }, 14.0 * scale, 1.9, rfg)
+                                let nm_st = v.style(ui.Style {
+                                    font: mono_font(font_pt(12.0, scale), FACE_MONO_REG)
+                                    color: .Some(rfg)
+                                })
+                                let shown = bloot_core.truncate_middle(entry.name, 36u64)
+                                v.text_box("nm", shown, .Fill, .Hug, nm_st)
+                                if entry.kind is .File {
+                                    let sz_st = v.style(ui.Style {
+                                        font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                                        color: .Some(pal.text_muted)
+                                    })
+                                    v.text("sz", bloot_core.format_bytes(entry.size_bytes), sz_st)
+                                }
+                            }
+                            if entry.kind is .Dir {
+                                bloot_button(mut v, "open", "Open", BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .BrowserOpenDir { rel_path: entry.rel_path.clone() } })
+                            }
+                        }
+                    }
+                    if pages > 1u64 {
+                        v.row("pg", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                            bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, compact: true, scale: scale }, pal, .Core { msg: .BrowserPrevPage })
+                            let p_st = v.style(ui.Style { font: mono_font(font_pt(11.0, scale), FACE_MONO_REG), color: .Some(pal.text_muted) })
+                            v.text("n", "${page + 1u64} / $pages", p_st)
+                            bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, compact: true, scale: scale }, pal, .Core { msg: .BrowserNextPage })
+                        }
+                    }
+                }
+                .Rules => {
+                    v.row("add_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .End }) { mut v =>
+                        bloot_field(mut v, FieldConfig {
+                            key: "exc_input_field"
+                            label: "Exclude Pattern"
+                            value: app.exclude_input.clone()
+                            scale: scale
+                        }, pal) { move next => .Core { msg: .SetExcludeInput { text: move next } } }
+                        bloot_button(mut v, "add_exc", "Add", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Plus), scale: scale }, pal, .Core { msg: .AddExcludePattern })
+                    }
+                    let exc_lim = if app.exclude_patterns.len() < 12u64 { app.exclude_patterns.len() } else { 12u64 }
+                    let it_st = v.style(ui.Style { font: mono_font(font_pt(11.5, scale), FACE_MONO_REG), color: .Some(pal.text) })
+                    for i in 0u64..exc_lim {
+                        let pat = app.exclude_patterns[i]
+                        v.row("exc_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+                            v.text_box("p", bloot_core.truncate_middle(pat, 44u64), .Fill, .Hug, it_st)
+                            bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .RemoveExcludePattern { pattern: pat.clone() } })
+                        }
+                    }
+                }
+                .Summary => {
+                    let inc_active = app.preview_tab is .Included
+                    v.row("ptabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                        bloot_button(mut v, "tab_inc", "Included (${app.scan_entries.len()})", BtnSpec { variant: if inc_active { .Primary } else { .Ghost }, compact: true, scale: scale }, pal, .Core { msg: .SetPreviewTab { tab: .Included } })
+                        bloot_button(mut v, "tab_skip", "Skipped (${app.scan_skipped.len()})", BtnSpec { variant: if !inc_active { .Primary } else { .Ghost }, compact: true, scale: scale }, pal, .Core { msg: .SetPreviewTab { tab: .Skipped } })
+                        bloot_button(mut v, "rescan", "Rescan", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Refresh), scale: scale }, pal, .Core { msg: .RefreshScan })
+                    }
+                    let row_st = v.style(ui.Style { font: mono_font(font_pt(11.5, scale), FACE_MONO_REG), color: .Some(pal.text) })
+                    if inc_active {
+                        let items = bloot_core.filtered_scan_entries(app)
+                        let lim = if items.len() < 12u64 { items.len() } else { 12u64 }
+                        for i in 0u64..lim {
+                            let it = items[i]
+                            v.text_box("sc_${i}", "${bloot_core.truncate_middle(it.rel_path, 48u64)}  (${bloot_core.format_bytes(it.size)})", .Fill, .Hug, row_st)
+                        }
+                    } else {
+                        let items = bloot_core.filtered_scan_skipped(app)
+                        let lim = if items.len() < 12u64 { items.len() } else { 12u64 }
+                        for i in 0u64..lim {
+                            let it = items[i]
+                            v.text_box("sk_${i}", "${it.reason}: ${bloot_core.truncate_middle(it.rel_path, 42u64)}", .Fill, .Hug, row_st)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom encryption strip
+        let (pass_ok, _) = bloot_core.passphrase_validation(app)
+        let pass_short = if pass_ok {
+            "Key set"
+        } else if app.passphrase.len() < 8u64 {
+            "8+ chars"
+        } else if app.passphrase != app.passphrase_confirm {
+            "Mismatch"
+        } else {
+            "Confirm"
+        }
+        if compact {
+            v.col("pass_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                bloot_field(mut v, FieldConfig { key: "pass_field", label: "Passphrase", value: app.passphrase.clone(), placeholder: "Enter passphrase", scale: scale }, pal) { move next => .Core { msg: .SetPassphrase { text: move next } } }
+                bloot_field(mut v, FieldConfig { key: "pass_confirm_field", label: "Confirm", value: app.passphrase_confirm.clone(), placeholder: "Re-enter passphrase", scale: scale }, pal) { move next => .Core { msg: .SetPassphraseConfirm { text: move next } } }
+            }
+        } else {
+            let pcols: [ui.GridTrack; 2] = [.Fr { n: 1.0 }, .Fr { n: 1.0 }]
+            v.grid("pass_grid", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, pcols) { mut v =>
+                bloot_field(mut v, FieldConfig { key: "pass_field", label: "Passphrase (8+ chars)", value: app.passphrase.clone(), placeholder: "Enter passphrase", scale: scale }, pal) { move next => .Core { msg: .SetPassphrase { text: move next } } }
+                bloot_field(mut v, FieldConfig { key: "pass_confirm_field", label: "Confirm Passphrase", value: app.passphrase_confirm.clone(), placeholder: "Re-enter passphrase", scale: scale }, pal) { move next => .Core { msg: .SetPassphraseConfirm { text: move next } } }
+            }
+        }
+
+        // Slim destination awareness line (shows USB auto-target vs custom Dest override)
+        v.row("dest_info", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+            let d_col = if app.backup_out_dir_custom { pal.warn_soft_fg } else { pal.text_muted }
+            let d_st = v.style(ui.Style {
+                font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+                color: .Some(d_col)
+            })
+            let dest_msg = if app.backup_out_dir_custom {
+                "Custom destination: ${bloot_core.truncate_middle(app.backup_out_dir, 40u64)}"
+            } else {
+                "Destination (USB default): ${bloot_core.truncate_middle(app.backup_out_dir, 46u64)}"
+            }
+            v.text_box("dest_lbl", dest_msg, .Fill, .Hug, d_st)
+            if app.backup_out_dir_custom {
+                bloot_button(mut v, "reset_usb_dest", "Use USB", BtnSpec { variant: .Ghost, compact: true, icon: .Some(.Usb), scale: scale }, pal, .Core { msg: .ResetBackupOutDirToUsb })
+            }
+        }
+
+        if compact {
+            v.col("ffoot", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                v.row("ff_l", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    bloot_pill(mut v, "pst", pass_short, if pass_ok { .Ok } else { .Warn }, .Some(if pass_ok { .Lock } else { .Unlock }), scale, pal)
+                    let c_lbl = match app.cipher { .Gpg => "GPG", .Age => "age" }
+                    bloot_button(mut v, "cipher", c_lbl, BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .ToggleCipher })
+                    bloot_button(mut v, "out_dir", "Dest", BtnSpec { variant: .Ghost, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .BackupOutDir })
+                }
+                v.row("ff_r", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if bloot_core.can_start_backup(app) {
+                        bloot_button(mut v, "start_backup", "Write Backup", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Shield), scale: scale }, pal, .Core { msg: .StartBackup })
+                    }
+                    bloot_button(mut v, "done", "Done", BtnSpec { variant: .Primary, compact: true, scale: scale }, pal, .CloseSheet)
+                }
+            }
+        } else {
+            v.row("ffoot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .SpaceBetween }) { mut v =>
+                v.row("ff_l", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    bloot_pill(mut v, "pst", pass_short, if pass_ok { .Ok } else { .Warn }, .Some(if pass_ok { .Lock } else { .Unlock }), scale, pal)
+                    let c_lbl = match app.cipher { .Gpg => "GPG", .Age => "age" }
+                    bloot_button(mut v, "cipher", c_lbl, BtnSpec { variant: .Ghost, compact: true, scale: scale }, pal, .Core { msg: .ToggleCipher })
+                    bloot_button(mut v, "out_dir", "Dest", BtnSpec { variant: .Ghost, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .BackupOutDir })
+                }
+                v.row("ff_r", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+                    if bloot_core.can_start_backup(app) {
+                        bloot_button(mut v, "start_backup", "Write Backup", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Shield), scale: scale }, pal, .Core { msg: .StartBackup })
+                    }
+                    bloot_button(mut v, "done", "Done", BtnSpec { variant: .Primary, compact: true, scale: scale }, pal, .CloseSheet)
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_iso_details_sheet(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    bloot_sheet_frame(
+        mut v,
+        "iso_sheet",
+        "Linux ISO Options",
+        SheetSpec { max_w: 540.0, max_h: 420.0, info_active: st.sheet_help_open, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .Some(.ToggleSheetHelp),
+        .CloseSheet,
+    ) { mut v =>
+        draw_inline_busy_banner(st, scale, pal, mut v)
+        if st.sheet_help_open {
+            bloot_callout(
+                mut v,
+                "help_box",
+                .Info,
+                "Copies your .iso to BLOOT_DATA/isos and updates UEFI GRUB. Auto-detects loopback.cfg, Ubuntu/Pop!_OS, Fedora, Arch, and Alpine. Source ISO is only read.",
+                .Info,
+                scale,
+                pal,
+            )
+        }
+        v.row("iso_r", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            bloot_field(mut v, FieldConfig {
+                key: "iso_path_field"
+                label: "ISO Path"
+                value: app.iso_path.clone()
+                placeholder: "/path/to/linux.iso"
+                scale: scale
+            }, pal) { move next => .Core { msg: .SetIsoPath { text: move next } } }
+            bloot_button(mut v, "browse", "Browse", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Folder), scale: scale }, pal, .BrowseNative { target: .IsoFile })
+        }
+        bloot_field(mut v, FieldConfig {
+            key: "iso_sha_field"
+            label: "Expected SHA-256 (Optional)"
+            value: app.iso_expected_sha256.clone()
+            placeholder: "Optional 64-hex SHA-256"
+            scale: scale
+        }, pal) { move next => .Core { msg: .SetIsoSha256 { text: move next } } }
+
+        let st_detail_st = v.style(ui.Style {
+            font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+            color: .Some(pal.text_muted)
+        })
+        match app.iso_status {
+            .Empty => bloot_pill(mut v, "st", "Not inspected", .Neutral, .None, scale, pal)
+            .Supported { profile_label, iso_name, size_bytes, .. } => {
+                v.col("st_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    bloot_pill(mut v, "st", "Verified", .Ok, .Some(.Check), scale, pal)
+                    v.text_box("det", "$iso_name (${bloot_core.format_bytes(size_bytes)}) - $profile_label", .Fill, .Hug, st_detail_st)
+                }
+            }
+            .Unsupported { reason } => {
+                v.col("st_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    bloot_pill(mut v, "st", "Unsupported", .Danger, .Some(.Warn), scale, pal)
+                    v.text_box("det", reason, .Fill, .Hug, st_detail_st)
+                }
+            }
+            .ShaMismatch { .. } => {
+                v.col("st_box", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                    bloot_pill(mut v, "st", "Mismatch", .Danger, .Some(.Warn), scale, pal)
+                    v.text_box("det", "SHA-256 checksum does not match file.", .Fill, .Hug, st_detail_st)
+                }
+            }
+        }
+
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            bloot_button(mut v, "inspect_iso", "Inspect", BtnSpec { variant: .Secondary, compact: true, scale: scale }, pal, .Core { msg: .InspectIso })
+            bloot_button(mut v, "add_iso", "Write ISO", BtnSpec { variant: .Primary, disabled: !bloot_core.can_add_iso(app), compact: true, icon: .Some(.Disc), scale: scale }, pal, .Core { msg: .ApplyAddIso })
+        }
+    }
+}
+
+priv fn verify_row_tone(s: bloot_core.VerifyCheckState) -> (str, Tone, Option<IconKind>) {
+    match s {
+        .Pending => ("Pending", .Neutral, .None)
+        .Passed => ("Passed", .Ok, .Some(.Check))
+        .Failed => ("Failed", .Danger, .Some(.Warn))
+    }
+}
+
+priv fn draw_verify_sheet(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    bloot_sheet_frame(
+        mut v,
+        "verify_sheet",
+        "Replug & Verify USB",
+        SheetSpec { max_w: 490.0, max_h: 430.0, info_active: st.sheet_help_open, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .Some(.ToggleSheetHelp),
+        .CloseSheet,
+    ) { mut v =>
+        draw_inline_busy_banner(st, scale, pal, mut v)
+        if st.sheet_help_open {
+            bloot_callout(
+                mut v,
+                "help_box",
+                .Info,
+                "Unplugging clears OS disk cache so fake flash drives or corrupt writes fail verification before you wipe your computer.",
+                .Info,
+                scale,
+                pal,
+            )
+        }
+        let cue_st = v.style(ui.Style {
+            bg: .Some(pal.warn_soft_bg)
+            radius: RADIUS_CTRL
+            corners: .Squircle
+            pad: ui.Insets.xy(12.0, 9.0)
+        })
+        v.row("cue", ui.Box { style: cue_st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            draw_icon(mut v, "ic", .Warn, 15.0 * scale, 2.0, pal.warn_soft_fg)
+            let ct = v.style(ui.Style { font: mono_font(font_pt(11.5, scale), FACE_MONO_MED), color: .Some(pal.warn_soft_fg) })
+            v.text_box("t", "Unplug USB for 5s, replug, then verify.", .Fill, .Hug, ct)
+        }
+
+        let row_st = v.style(ui.Style {
+            bg: .Some(pal.recessed)
+            border_w: 1.0
+            border: .Some(pal.border)
+            radius: RADIUS_CTRL
+            corners: .Squircle
+            pad: ui.Insets.xy(12.0, 9.0)
+        })
+        let lbl_st = v.style(ui.Style { font: sans_font(font_pt(13.0, scale), FACE_SANS_MED), color: .Some(pal.text) })
+
+        let (m_l, m_t, m_i) = verify_row_tone(app.verify_manifest)
+        v.row("c1", ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("l", "Archive & SHA-256 Manifest", lbl_st)
+            bloot_pill(mut v, "b", m_l, m_t, m_i, scale, pal)
+        }
+        let (i_l, i_t, i_i) = verify_row_tone(app.verify_iso)
+        v.row("c2", ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("l", "Bootable ISO Checksum", lbl_st)
+            bloot_pill(mut v, "b", i_l, i_t, i_i, scale, pal)
+        }
+        let (g_l, g_t, g_i) = verify_row_tone(app.verify_grub)
+        v.row("c3", ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+            v.text("l", "UEFI GRUB Script", lbl_st)
+            bloot_pill(mut v, "b", g_l, g_t, g_i, scale, pal)
+        }
+
+        let note_st = v.style(ui.Style { font: mono_font(font_pt(11.0, scale), FACE_MONO_REG), color: .Some(pal.text_muted) })
+        v.text_box("r321", "Keep one copy of backup.tar.zst.gpg off this USB.", .Fill, .Hug, note_st)
+
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+            bloot_button(mut v, "close_btn", "Close", BtnSpec { variant: .Secondary, compact: true, scale: scale }, pal, .CloseSheet)
+            bloot_button(mut v, "run_verify", "Run Verify", BtnSpec { variant: .Primary, compact: true, icon: .Some(.Shield), scale: scale }, pal, .Core { msg: .RunVerify })
+        }
+    }
+}
+
+priv fn draw_info_sheet(st: GuiState, topic: InfoTopic, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    let title = match topic {
+        .Iso => "About Linux ISO"
+        .Files => "About My Files & Defaults"
+        .Usb => "About USB Drive & Formatting"
+        .Restore => "About Safe Restore"
+    }
+    bloot_sheet_frame(
+        mut v,
+        "info_sheet",
+        title,
+        SheetSpec { max_w: 500.0, max_h: 420.0, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .None,
+        .CloseSheet,
+    ) { mut v =>
+        let body_st = v.style(ui.Style {
+            font: sans_font(font_pt(12.5, scale), FACE_SANS_REG)
+            color: .Some(pal.text)
+        })
+        let meta_st = v.style(ui.Style {
+            font: mono_font(font_pt(11.5, scale), FACE_MONO_REG)
+            color: .Some(pal.text_muted)
+        })
+        match topic {
+            .Iso => {
+                v.text_box("p1", "Default: Optional. Skip this card if you only want an encrypted file backup.", .Fill, .Hug, body_st)
+                v.text_box("p2", "Function: Copies your Linux .iso to BLOOT_DATA/isos and updates UEFI GRUB (BLOOT_EFI/boot/grub/grub.cfg).", .Fill, .Hug, meta_st)
+                v.text_box("p3", "Supports: GRUB loopback.cfg, Ubuntu/Pop!_OS, Fedora, Arch, and Alpine. Open the sliders icon for optional SHA-256 verification.", .Fill, .Hug, meta_st)
+                bloot_callout(mut v, "c1", .Check, "Non-destructive: your original .iso file on this PC is only read.", .Ok, scale, pal)
+            }
+            .Files => {
+                v.text_box("p1", "Default destination: Saves automatically to your USB at BLOOT_DATA/bloot (current: ${bloot_core.truncate_middle(app.backup_out_dir, 40u64)}).", .Fill, .Hug, body_st)
+                v.text_box("p2", "Optional Dest override: Inside Edit Files, only change Dest if you want a separate local 3-2-1 copy off the USB.", .Fill, .Hug, meta_st)
+                v.text_box("p3", "Default cipher: GPG passphrase encryption (backup.tar.zst.gpg). Click GPG inside Edit Files to switch to age.", .Fill, .Hug, meta_st)
+                bloot_callout(mut v, "c1", .Info, "Re-running backup replaces the prior USB archive atomically so the previous copy stays intact until writing finishes.", .Info, scale, pal)
+            }
+            .Usb => {
+                v.text_box("p1", "Auto-detection: USB sticks already holding BLOOT_EFI + BLOOT_DATA skip formatting and mount automatically.", .Fill, .Hug, body_st)
+                bloot_callout(mut v, "c_warn", .Warn, "DESTRUCTIVE FORMAT: Formatting a new or existing live USB (such as a Pop!_OS Pop_OS + writable stick) permanently erases every partition and file on that USB, then creates and mounts BLOOT_EFI (512 MiB FAT32) + BLOOT_DATA (ext4).", .Danger, scale, pal)
+                bloot_callout(mut v, "c_safe", .Shield, "Safety lock: Internal SSDs/NVMe drives, OS mounts (/), swap, and LVM/LUKS volumes are permanently locked out.", .Ok, scale, pal)
+            }
+            .Restore => {
+                v.text_box("p1", "Auto-detection: Plugging in a bloot USB auto-fills Backup Folder from its mounted BLOOT_DATA/bloot path.", .Fill, .Hug, body_st)
+                v.text_box("p2", "Dry-run gate: Preview inspects the archive first and reports new files, conflicts, and .ssh keys before touching disk.", .Fill, .Hug, meta_st)
+                bloot_callout(mut v, "c_safe", .Check, "Non-destructive: existing files are never overwritten. Conflicts move safely to ~/bloodboot-replaced and ~/.ssh modes lock to 0700/0600.", .Ok, scale, pal)
+            }
+        }
+        v.row("foot", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End }) { mut v =>
+            bloot_button(mut v, "ok", "Got it", BtnSpec { variant: .Primary, compact: true, scale: scale }, pal, .CloseSheet)
+        }
+    }
+}
+
+priv fn draw_erase_modal(st: GuiState, scale: f32, pal: BlootPalette, mut v: ui.View<GuiMsg>) {
+    let app = st.app
+    if !app.erase_modal_open {
         return
     }
-    let unlocked = bloot_core.can_confirm_erase(st)
-    let scrim_st = v.style(ui.Style {
-        overlay: true
-        blocks_input: true
-        bg: .Some(pal.scrim)
-        pad: ui.Insets.all(16.0)
-    })
-    v.stack("erase_modal", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, |mut v| {
-        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
-            let panel_st = v.style(ui.Style {
-                overlay: true
-                blocks_input: true
-                bg: .Some(pal.surface)
-                border_w: 2.0
-                border: .Some(pal.danger)
-                radius: 8.0
-                corners: .Rounded
-                pad: ui.Insets.all(16.0)
-            })
-            v.scroll("panel", ui.Box { style: panel_st, w: .Fill, max_w: 460.0, h: .Fill, max_h: 440.0, gap: 12.0 }, |mut v| {
-                v.describe_dialog()
-                // Escape always cancels; bare Enter is intentionally NEVER bound to destructive erase.
-                v.key(.Escape, ui.Mods {}, .CloseEraseModal)
-                let title_st = v.style(ui.Style {
-                    font: ui.Font.sized(font_pt(16.0, scale), ui.FACE_SEMIBOLD)
-                    color: .Some(pal.danger_soft_fg)
-                })
-                v.text_box("title", "Confirm Erase and Prepare USB", .Fill, .Hug, title_st)
-                bloot_alert(
-                    mut v,
-                    "warn",
-                    "[DESTRUCTIVE ACTION]",
-                    "All data on ${st.selected_device_path} will be erased and replaced with BLOOT_EFI + BLOOT_DATA.",
-                    .Danger,
-                    scale,
-                    pal,
-                )
-                bloot_text_field(mut v, FieldConfig {
-                    key: "confirm_field"
-                    label: "Type '${st.selected_device_name}' to unlock"
-                    value: st.erase_confirm_input.clone()
-                    helper: if unlocked { "Exact basename matched. Ready to erase." } else { "Button stays disabled until exact device basename matches." }
-                    helper_tone: if unlocked { .Ok } else { .Warn }
-                    scale: scale
-                }, pal, |move next| .SetEraseConfirmInput { text: move next })
-
-                if compact {
-                    v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
-                        bloot_button(mut v, "cancel", "Cancel", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .CloseEraseModal)
-                        bloot_button(mut v, "confirm", "Confirm Erase", BtnSpec { variant: .Danger, disabled: !unlocked, fill: true, scale: scale }, pal, .ConfirmErase)
-                    })
-                } else {
-                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
-                        bloot_button(mut v, "cancel", "Cancel", BtnSpec { variant: .Secondary, scale: scale }, pal, .CloseEraseModal)
-                        bloot_button(mut v, "confirm", "Confirm Erase", BtnSpec { variant: .Danger, disabled: !unlocked, scale: scale }, pal, .ConfirmErase)
-                    })
-                }
-            })
+    let unlocked = bloot_core.can_confirm_erase(app)
+    let existing = selected_device_existing_labels(app)
+    // Escape cancels; bare Enter is intentionally NEVER bound to destructive erase.
+    bloot_sheet_frame(
+        mut v,
+        "erase_modal",
+        "Erase & Format USB Drive?",
+        SheetSpec { max_w: 480.0, max_h: 440.0, danger: true, reduced_motion: app.reduced_motion, scale: scale },
+        pal,
+        .None,
+        .Core { msg: .CloseEraseModal },
+    ) { mut v =>
+        let warn_st = v.style(ui.Style {
+            bg: .Some(pal.danger_soft_bg)
+            radius: RADIUS_CTRL
+            corners: .Squircle
+            pad: ui.Insets.xy(12.0, 10.0)
         })
-    })
+        v.row("warn", ui.Box { style: warn_st, w: .Fill, h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+            draw_icon(mut v, "ic", .Warn, 18.0 * scale, 2.0, pal.danger_soft_fg)
+            v.col("txt", ui.Box { w: .Fill, h: .Hug, gap: 3.0 }) { mut v =>
+                let h_st = v.style(ui.Style { font: mono_font(font_pt(12.5, scale), FACE_MONO_SEMI), color: .Some(pal.danger_soft_fg) })
+                let d_st = v.style(ui.Style { font: mono_font(font_pt(11.0, scale), FACE_MONO_REG), color: .Some(pal.danger_soft_fg) })
+                v.text_box("dev", "${app.selected_device_path} - ${selected_device_model(app)} (${bloot_core.format_bytes(selected_device_size(app))})", .Fill, .Hug, h_st)
+                v.text_box("sub", "DESTRUCTIVE: Permanently erases ALL partitions and data on this USB.", .Fill, .Hug, d_st)
+                if !existing.is_empty() {
+                    v.text_box("vols", "Volumes to be wiped: $existing", .Fill, .Hug, h_st)
+                }
+            }
+        }
+
+        bloot_callout(
+            mut v,
+            "what_next",
+            .Info,
+            "Unmounts existing volumes, creates BLOOT_EFI (512 MiB) + BLOOT_DATA (ext4), and mounts them automatically. Internal drives are untouched.",
+            .Info,
+            scale,
+            pal,
+        )
+
+        bloot_field(mut v, FieldConfig {
+            key: "confirm_field"
+            label: "Type '${app.selected_device_name}' to unlock"
+            value: app.erase_confirm_input.clone()
+            placeholder: app.selected_device_name.clone()
+            helper: if unlocked { "Matched - ready to erase" } else { "Exact device name required" }
+            helper_tone: if unlocked { .Ok } else { .Warn }
+            scale: scale
+        }, pal) { move next => .Core { msg: .SetEraseConfirmInput { text: move next } } }
+
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            bloot_button(mut v, "cancel", "Cancel", BtnSpec { variant: .Secondary, compact: true, scale: scale }, pal, .Core { msg: .CloseEraseModal })
+            bloot_button(mut v, "confirm", "Erase & Format USB", BtnSpec { variant: .Danger, disabled: !unlocked, compact: true, icon: .Some(.Bolt), scale: scale }, pal, .Core { msg: .ConfirmErase })
+        }
+    }
 }
 
-priv fn draw_main_content(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    let scroll_st = v.style(ui.Style {
-        pad: ui.Insets.all(if compact { 12.0 } else { 20.0 })
-    })
-    v.scroll("main_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill, align: .Center }, |mut v| {
-        v.col("pane", ui.Box { w: .Fill, max_w: 760.0, h: .Hug, gap: 12.0 }, |mut v| {
-            if !st.error_msg.is_empty() {
-                bloot_alert(mut v, "err_banner", "[ERROR]", st.error_msg, .Danger, scale, pal)
-            } else if !st.notice.is_empty() {
-                bloot_alert(mut v, "notice_banner", "[STATUS]", st.notice, .Info, scale, pal)
-            }
-            match st.mode {
-                .Prepare => match st.step {
-                    .Drive => draw_drive_step(st, compact, scale, pal, mut v)
-                    .Backup => draw_backup_step(st, compact, scale, pal, mut v)
-                    .AddIso => draw_iso_step(st, compact, scale, pal, mut v)
-                    .Verify => draw_verify_step(st, compact, scale, pal, mut v)
-                }
-                .Restore => draw_restore_screen(st, compact, scale, pal, mut v)
-            }
-        })
-    })
-}
-
-pub fn draw_gui(st: bloot_core.AppState, mut v: ui.View<bloot_core.AppMsg>) {
-    // Use v.vp() (never v.width()/v.height()) so strict ViewportRead linting stays clean.
+pub fn draw_gui(st: GuiState, mut v: ui.View<GuiMsg>) {
     let vp = v.vp()
-    let scale = scale_f32(st)
-    let pal = palette_for(st.theme)
-    let compact = vp.w < 800.0 || scale >= 1.5
+    let scale = scale_f32(st.app)
+    let pal = palette_for(st.app.theme)
+    let compact = vp.w < 740.0 || scale >= 1.5
 
     // Single opaque root background avoids RedundantOverdraw.
-    let root_st = v.style(ui.Style {
-        bg: .Some(pal.bg)
-    })
-    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }, |mut v| {
-        if compact {
-            v.col("shell_compact", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                draw_topbar_compact(st, scale, pal, mut v)
-                draw_main_content(st, compact, scale, pal, mut v)
-            })
-        } else {
-            v.row("shell_wide", ui.Box { w: .Fill, h: .Fill }, |mut v| {
-                draw_rail_wide(st, scale, pal, mut v)
-                draw_main_content(st, compact, scale, pal, mut v)
-            })
+    let root_st = v.style(ui.Style { bg: .Some(pal.bg) })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("shell", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let frame_w: ui.Sizing = if vp.w > WIN_W + 40.0 && !compact { .Fixed { pt: WIN_W } } else { .Fill }
+            let frame_h: ui.Sizing = if vp.h > WIN_H + 40.0 && !compact { .Fixed { pt: WIN_H } } else { .Fill }
+            let frame_st = if vp.w > WIN_W + 40.0 && !compact {
+                v.style(ui.Style {
+                    border_w: 1.0
+                    border: .Some(pal.border)
+                    radius: RADIUS_CARD
+                    corners: .Rounded
+                    clip_children: true
+                })
+            } else {
+                ui.StyleId.none()
+            }
+            v.col("frame", ui.Box { style: frame_st, w: frame_w, h: frame_h }) { mut v =>
+                draw_header(st, scale, pal, mut v)
+                match st.app.mode {
+                    .Prepare => draw_prepare_stage(st, compact, scale, pal, mut v)
+                    .Restore => draw_restore_stage(st, compact, scale, pal, mut v)
+                }
+                draw_bottom_dock(st, compact, scale, pal, mut v)
+            }
         }
-        draw_erase_modal(st, compact, scale, pal, mut v)
-    })
-}
 
-pub fn on_gui_msg_live(mut st: bloot_core.AppState, move msg: bloot_core.AppMsg, mut cmds: ui.Cmds<bloot_core.AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.CryptoCodec, bloot_core.FileModes } {
-    let eff = bloot_core.reduce_app_msg(mut st, msg)
-    if eff is .QuitApp {
-        cmds.quit()
-        return
+        // Strict single-modality overlay stack: Erase confirmation takes highest priority.
+        if st.app.erase_modal_open {
+            draw_erase_modal(st, scale, pal, mut v)
+        } else {
+            match st.sheet {
+                .None => ()
+                .DrivePicker => draw_drive_picker_sheet(st, scale, pal, mut v)
+                .FilesPicker => draw_files_picker_sheet(st, compact, scale, pal, mut v)
+                .IsoDetails => draw_iso_details_sheet(st, scale, pal, mut v)
+                .VerifySheet => draw_verify_sheet(st, scale, pal, mut v)
+                .InfoSheet { topic } => draw_info_sheet(st, topic, scale, pal, mut v)
+            }
+        }
     }
-    bloot_core.execute_live_effect(mut st, eff)
 }

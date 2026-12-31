@@ -1,21 +1,960 @@
 namespace bloot_gui
 
+priv fn start_dir_for_portal(st: GuiState, target: PortalTarget) -> str needs { std.sys.Fs } {
+    match target {
+        .IsoFile => {
+            let dl = std.path.join(st.app.home_dir, "Downloads")
+            if std.sys.Fs.exists(dl) ?? false { dl } else { st.app.home_dir.clone() }
+        }
+        .BackupOutDir => {
+            if std.sys.Fs.exists(st.app.backup_out_dir) ?? false { st.app.backup_out_dir.clone() } else { st.app.home_dir.clone() }
+        }
+        .SourceHomeDir => st.app.home_dir.clone()
+        .RestoreBackupDir => {
+            if std.sys.Fs.exists(st.app.restore_backup_path) ?? false { st.app.restore_backup_path.clone() } else { st.app.home_dir.clone() }
+        }
+        .RestoreTargetHome => st.app.restore_target_home.clone()
+        .None => st.app.home_dir.clone()
+    }
+}
+
+priv fn parse_u32_or_zero(s: str) -> u32 {
+    std.num.parse_u32(s.trim()) catch {
+        std.Malformed { .. } => 0u32
+        std.Overflow { .. } => 0u32
+    }
+}
+
+/// Parses a `BLOOT_PROGRESS|<pct>|<stage>` line emitted by `--privileged-usb-init`.
+pub fn parse_progress_line(line: str) -> Option<(u32, str)> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("BLOOT_PROGRESS|") {
+        return .None
+    }
+    let parts = trimmed.split("|")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    let pct = parse_u32_or_zero(parts[1u64])
+    let clamped = if pct > 100u32 { 100u32 } else { pct }
+    let label = parts[2u64].trim().clone()
+    .Some((clamped, label))
+}
+
+priv fn parse_ok_line(line: str) -> Option<(str, str)> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("BLOOT_OK|") {
+        return .None
+    }
+    let parts = trimmed.split("|")
+    if parts.len() < 3u64 {
+        return .None
+    }
+    .Some((parts[1u64].trim().clone(), parts[2u64].trim().clone()))
+}
+
+priv fn extract_bloot_err_line(stderr: str) -> str {
+    let lines = stderr.split("\n")
+    let fallback = ""
+    for ln in lines {
+        let t = ln.trim()
+        if t.is_empty() {
+            continue
+        }
+        if t.starts_with("BLOOT_ERR|") {
+            let parts = t.split("|")
+            if parts.len() >= 2u64 {
+                return parts[1u64].trim().clone()
+            }
+        }
+        if fallback.is_empty() {
+            fallback = t.clone()
+        }
+    }
+    fallback
+}
+
+priv fn query_current_uid_gid() -> (u32, u32) needs { std.sys.Process } {
+    let uid = match try bloot_core.run_checked_cmd("id", ["-u"]) {
+        .Ok(out) => parse_u32_or_zero(out.stdout)
+        .Err(_) => 1000u32
+    }
+    let gid = match try bloot_core.run_checked_cmd("id", ["-g"]) {
+        .Ok(out) => parse_u32_or_zero(out.stdout)
+        .Err(_) => uid
+    }
+    (uid, gid)
+}
+
+priv fn emit_stdout_line(line: str) needs { std.sys.Stdio } {
+    let bytes = std.bytes.of_str("$line\n")
+    match try std.sys.Stdio.write_out(bytes.view_of()) {
+        .Ok(_) => ()
+        .Err(e) => std.sys.Stdio.eprintln("progress write failed: $e")
+    }
+}
+
+priv struct PrivInitArgs {
+    device_path: str
+    confirm_basename: str
+    uid_str: str
+    gid_str: str
+}
+
+/// Runs inside `pkexec <self_exe> --privileged-usb-init <dev> <confirm> <uid> <gid>` with zero GUI/GPU setup.
+priv fn run_privileged_usb_init_cli(
+    cfg: PrivInitArgs,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, bloot_core.FileModes } {
+    let uid = parse_u32_or_zero(cfg.uid_str)
+    let gid = parse_u32_or_zero(cfg.gid_str)
+    let opts = bloot_core.UsbInitOptions {
+        device_path: cfg.device_path.clone()
+        confirm_basename: cfg.confirm_basename.clone()
+        policy: bloot_core.UsbGatePolicy {}
+        owner_uid: if uid > 0u32 { .Some(uid) } else { .None }
+        owner_gid: if uid > 0u32 { .Some(gid) } else { .None }
+    }
+    let res = try bloot_core.run_usb_init_with_progress(opts) { pct, stage =>
+        emit_stdout_line("BLOOT_PROGRESS|$pct|$stage")
+    }
+    match res {
+        .Ok(rep) => {
+            emit_stdout_line("BLOOT_OK|${rep.efi_part}|${rep.data_part}")
+            0u8
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("BLOOT_ERR|${bloot_core.format_error_human(e)}")
+            1u8
+        }
+    }
+}
+
+priv struct JobRequest {
+    eff: bloot_core.AppEffect
+    app: bloot_core.AppState
+    self_exe: str
+}
+
+priv enum JobEvent {
+    Progress { pct: u32, label: str, indeterminate: bool }
+    Completed { app: bloot_core.AppState, auto_select_usb: bool }
+}
+
+priv fn initial_job_meta(eff: bloot_core.AppEffect) -> (BusyKind, str, u32, bool) {
+    match eff {
+        .RunUsbInit { .. } => (.FormatUsb, "Preparing USB format...", 5u32, true)
+        .RunBackup => (.Backup, "Preparing encrypted backup...", 5u32, false)
+        .RunAddIso => (.Iso, "Validating Linux ISO...", 5u32, false)
+        .InspectIso { .. } => (.Iso, "Inspecting ISO & computing SHA-256...", 0u32, true)
+        .RunVerify => (.Verify, "Verifying USB backup & GRUB...", 15u32, false)
+        .RunRestorePreview => (.Restore, "Previewing encrypted backup...", 0u32, true)
+        .RunRestoreApply => (.Restore, "Restoring files safely...", 0u32, true)
+        .RefreshDevices => (.Scan, "Scanning USB drives...", 0u32, true)
+        .RunScan => (.Scan, "Scanning selected files...", 0u32, true)
+        .LoadBrowserDir => (.Scan, "Loading folder contents...", 0u32, true)
+        _ => (.Scan, "Working...", 0u32, true)
+    }
+}
+
+priv fn send_progress(ev_sink: std.sync.Sink<JobEvent>, pct: u32, label: str, indeterminate: bool) {
+    let _ = ev_sink.try_send(.Progress { pct: pct, label: label.clone(), indeterminate: indeterminate })
+}
+
+priv fn finish_usb_format_mount(
+    mut app: bloot_core.AppState,
+    device_path: str,
+    efi_part: str,
+    data_part: str,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process } {
+    app.usb_prepared = true
+    bloot_core.invalidate_verify(mut app)
+    send_progress(ev_sink, 95u32, "Mounting BLOOT_EFI & BLOOT_DATA...", false)
+    match try bloot_core.ensure_bloot_usb_mounted(efi_part, data_part) {
+        .Ok(mnt) => {
+            app.efi_mount = mnt.efi_mount.clone()
+            app.data_mount = mnt.data_mount.clone()
+            if !app.backup_out_dir_custom {
+                app.backup_out_dir = "${app.data_mount}/bloot"
+            }
+            if !app.restore_backup_path_custom {
+                app.restore_backup_path = "${app.data_mount}/bloot"
+                app.restore_usb_detected = true
+            }
+            match try bloot_core.list_host_block_devices() {
+                .Ok(devs) => {
+                    app.devices = bloot_core.classify_usb_candidates(devs, bloot_core.UsbGatePolicy {})
+                    bloot_core.sync_usb_mount_state(mut app)
+                    app.usb_prepared = true
+                }
+                .Err(_) => ()
+            }
+            app.notice = "Formatted $device_path and mounted BLOOT_DATA at ${app.data_mount}."
+        }
+        .Err(me) => {
+            app.notice = "Formatted $device_path; mount BLOOT_DATA in Files if needed (${bloot_core.format_error_human(me)})."
+        }
+    }
+    app.step = .Backup
+}
+
+priv fn run_usb_init_job(
+    mut app: bloot_core.AppState,
+    device_path: str,
+    confirm_basename: str,
+    self_exe: str,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.FileModes } {
+    let (uid, gid) = query_current_uid_gid()
+    if uid == 0u32 {
+        let res = try bloot_core.run_usb_init_with_progress(bloot_core.UsbInitOptions {
+            device_path: device_path.clone()
+            confirm_basename: confirm_basename.clone()
+            policy: bloot_core.UsbGatePolicy {}
+        }) { pct, stage =>
+            send_progress(ev_sink, pct, stage, false)
+        }
+        match res {
+            .Ok(rep) => {
+                finish_usb_format_mount(mut app, rep.device_path, rep.efi_part, rep.data_part, ev_sink)
+            }
+            .Err(e) => {
+                app.error_msg = "USB format failed: ${bloot_core.format_error_human(e)}"
+            }
+        }
+        return
+    }
+
+    if !bloot_core.has_tool("pkexec") {
+        app.error_msg = "Administrator privileges required to format USB (pkexec not found). Run with sudo or install polkit."
+        return
+    }
+    if self_exe.is_empty() {
+        app.error_msg = "Could not locate bloot_gui executable for pkexec privilege elevation."
+        return
+    }
+
+    send_progress(ev_sink, 5u32, "Waiting for administrator authentication...", true)
+    let cmd = std.sys.command("pkexec")
+    std.sys.arg(mut cmd, self_exe)
+    std.sys.arg(mut cmd, "--privileged-usb-init")
+    std.sys.arg(mut cmd, device_path)
+    std.sys.arg(mut cmd, confirm_basename)
+    std.sys.arg(mut cmd, "$uid")
+    std.sys.arg(mut cmd, "$gid")
+
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { kind, path } => {
+            app.error_msg = "Failed to launch pkexec: $kind ($path)"
+            return
+        }
+    }
+    child.close_stdin()
+
+    let efi_part = bloot_core.partition_path_for(device_path, 1u32)
+    let data_part = bloot_core.partition_path_for(device_path, 2u32)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let pending = ""
+    loop {
+        buf.clear()
+        let n = child.read_stdout_some(mut buf) catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        match try std.bytes.to_str(buf.view_of()) {
+            .Ok(chunk_str) => pending.push(chunk_str)
+            .Err(_) => continue
+        }
+        let lines = pending.split("\n")
+        if lines.len() > 1u64 {
+            for i in 0u64..(lines.len() - 1u64) {
+                let ln = lines[i]
+                if parse_progress_line(ln) is .Some((pct, label)) {
+                    send_progress(ev_sink, pct, label, false)
+                } else if parse_ok_line(ln) is .Some((ep, dp)) {
+                    efi_part = ep
+                    data_part = dp
+                }
+            }
+            pending = lines[lines.len() - 1u64].clone()
+        }
+    }
+    if !pending.trim().is_empty() {
+        if parse_ok_line(pending) is .Some((ep, dp)) {
+            efi_part = ep
+            data_part = dp
+        }
+    }
+
+    let out = child.close() catch {
+        std.sys.IoError { kind, path } => {
+            app.error_msg = "Failed to finish USB format process: $kind ($path)"
+            return
+        }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => {
+            finish_usb_format_mount(mut app, device_path, efi_part, data_part, ev_sink)
+        }
+        std.sys.Exit.Code { code } if code == 126u8 || code == 127u8 => {
+            app.error_msg = "Administrator authentication cancelled. USB was not modified."
+        }
+        std.sys.Exit.Code { code } => {
+            let clean = extract_bloot_err_line(out.stderr)
+            if clean.is_empty() {
+                app.error_msg = "USB format failed (exit $code)."
+            } else {
+                app.error_msg = "USB format failed: $clean"
+            }
+        }
+        _ => {
+            app.error_msg = "USB format process terminated unexpectedly."
+        }
+    }
+}
+
+priv fn run_backup_job(
+    mut app: bloot_core.AppState,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process, bloot_core.CryptoCodec, bloot_core.FileModes } {
+    if !app.backup_out_dir_custom {
+        send_progress(ev_sink, 5u32, "Checking USB mount...", false)
+        bloot_core.ensure_selected_usb_mounted_if_present(mut app)
+    }
+    let cfg = bloot_core.build_config_from_state(app)
+    let trimmed_out = app.backup_out_dir.trim()
+    let out_dir = if trimmed_out.is_empty() { "${app.data_mount}/bloot" } else { trimmed_out.clone() }
+    let res = try bloot_core.run_backup_with_progress(bloot_core.BackupOptions {
+        home_dir: app.home_dir.clone()
+        out_dir: out_dir
+        config: cfg
+        secret: app.passphrase.clone()
+    }) { pct, stage =>
+        send_progress(ev_sink, pct, stage, false)
+    }
+    app.backup_running = false
+    match res {
+        .Ok(rep) => {
+            app.backup_done = true
+            app.backup_progress_pct = 100u32
+            app.backup_files = rep.file_count
+            app.backup_bytes = rep.archive_size
+            app.backup_progress_path = rep.archive_path.clone()
+            bloot_core.invalidate_verify(mut app)
+            app.notice = "Backup saved: ${rep.file_count} files (${bloot_core.format_bytes(rep.archive_size)})."
+        }
+        .Err(e) => {
+            app.backup_progress_pct = 0u32
+            app.error_msg = "Backup failed: ${bloot_core.format_error_human(e)}"
+        }
+    }
+}
+
+priv fn run_add_iso_job(
+    mut app: bloot_core.AppState,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process, bloot_core.FileModes } {
+    send_progress(ev_sink, 3u32, "Checking USB mount...", false)
+    bloot_core.ensure_selected_usb_mounted_if_present(mut app)
+    let res = try bloot_core.run_add_iso_with_progress(bloot_core.AddIsoOptions {
+        iso_path: app.iso_path.trim().clone()
+        efi_mount: app.efi_mount.clone()
+        data_mount: app.data_mount.clone()
+        expected_sha256: app.iso_expected_sha256.trim().clone()
+    }) { pct, stage =>
+        send_progress(ev_sink, pct, stage, false)
+    }
+    match res {
+        .Ok(rep) => {
+            app.iso_added = true
+            bloot_core.invalidate_verify(mut app)
+            app.notice = "ISO added (${rep.iso_count} total) and grub.cfg updated."
+        }
+        .Err(e) => {
+            app.error_msg = "Add ISO failed: ${bloot_core.format_error_human(e)}"
+        }
+    }
+}
+
+priv fn run_verify_job(
+    mut app: bloot_core.AppState,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process, bloot_core.CryptoCodec } {
+    send_progress(ev_sink, 15u32, "Checking USB mount...", false)
+    bloot_core.ensure_selected_usb_mounted_if_present(mut app)
+    send_progress(ev_sink, 35u32, "Verifying encrypted backup & SHA-256...", false)
+    let trimmed_out = app.backup_out_dir.trim()
+    let backup_dir = if trimmed_out.is_empty() { "${app.data_mount}/bloot" } else { trimmed_out.clone() }
+    let res = try bloot_core.run_verify(bloot_core.VerifyOptions {
+        backup_dir: backup_dir
+        secret: app.passphrase.clone()
+        drop_cache: true
+    })
+    match res {
+        .Ok(rep) => {
+            app.verify_manifest = .Passed
+            send_progress(ev_sink, 78u32, "Validating UEFI GRUB script...", false)
+            let cfg_path = "${app.efi_mount}/boot/grub/grub.cfg"
+            let grub_res = try bloot_core.check_grub_script(cfg_path)
+            match grub_res {
+                .Ok(_) => app.verify_grub = .Passed
+                .Err(ge) => {
+                    app.verify_grub = .Failed
+                    app.error_msg = "grub.cfg check failed: ${bloot_core.format_error_human(ge)}"
+                }
+            }
+            app.verify_iso = .Passed
+            app.verified_done = (app.verify_manifest is .Passed) && (app.verify_grub is .Passed)
+            if app.verified_done {
+                app.notice = "Verified ${rep.verified_files} files from USB."
+            }
+        }
+        .Err(e) => {
+            app.verify_manifest = .Failed
+            app.verified_done = false
+            app.error_msg = "Verification failed: ${bloot_core.format_error_human(e)}"
+        }
+    }
+}
+
+priv fn execute_worker_job(
+    mut app: bloot_core.AppState,
+    eff: bloot_core.AppEffect,
+    self_exe: str,
+    ev_sink: std.sync.Sink<JobEvent>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.CryptoCodec, bloot_core.FileModes } {
+    match eff {
+        .RunUsbInit { device_path, confirm_basename } => {
+            run_usb_init_job(mut app, device_path, confirm_basename, self_exe, ev_sink)
+            false
+        }
+        .RunBackup => {
+            run_backup_job(mut app, ev_sink)
+            false
+        }
+        .RunAddIso => {
+            run_add_iso_job(mut app, ev_sink)
+            false
+        }
+        .RunVerify => {
+            run_verify_job(mut app, ev_sink)
+            false
+        }
+        .RefreshDevices => {
+            send_progress(ev_sink, 0u32, "Scanning USB drives...", true)
+            bloot_core.execute_live_effect(mut app, .RefreshDevices)
+            true
+        }
+        .InspectIso { iso_path, expected_sha256 } => {
+            send_progress(ev_sink, 0u32, "Inspecting ISO & computing SHA-256...", true)
+            bloot_core.execute_live_effect(mut app, .InspectIso { iso_path: iso_path.clone(), expected_sha256: expected_sha256.clone() })
+            false
+        }
+        .RunRestorePreview => {
+            send_progress(ev_sink, 0u32, "Previewing encrypted backup...", true)
+            bloot_core.execute_live_effect(mut app, .RunRestorePreview)
+            false
+        }
+        .RunRestoreApply => {
+            send_progress(ev_sink, 0u32, "Restoring files safely...", true)
+            bloot_core.execute_live_effect(mut app, .RunRestoreApply)
+            false
+        }
+        other => {
+            bloot_core.execute_live_effect(mut app, other)
+            false
+        }
+    }
+}
+
+priv fn run_live_worker(
+    req_ch: std.sync.Channel<JobRequest>,
+    ev_sink: std.sync.Sink<JobEvent>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.FileModes } {
+    loop {
+        let req = req_ch.recv() catch {
+            std.sync.ChannelClosed => break
+        }
+        let app = req.app
+        let auto_sel = match app.cipher {
+            .Gpg => provide { bloot_core.GpgCrypto } {
+                execute_worker_job(mut app, req.eff, req.self_exe, ev_sink)
+            }
+            .Age => provide { bloot_core.AgeIdentityCrypto } {
+                execute_worker_job(mut app, req.eff, req.self_exe, ev_sink)
+            }
+        }
+        let _ = ev_sink.send(.Completed { app: app, auto_select_usb: auto_sel })
+    }
+}
+
+priv fn enqueue_live_job(
+    mut st: GuiState,
+    eff: bloot_core.AppEffect,
+    self_exe: str,
+    req_sink: std.sync.Sink<JobRequest>,
+) {
+    if eff is .None {
+        return
+    }
+    let (kind, lbl, pct, indet) = initial_job_meta(eff)
+    st.busy = true
+    st.busy_kind = kind
+    st.busy_label = lbl
+    st.busy_pct = pct
+    st.busy_indeterminate = indet
+    st.app.error_msg = ""
+    let send_res = req_sink.try_send(JobRequest {
+        eff: eff.clone()
+        app: st.app.clone()
+        self_exe: self_exe.clone()
+    })
+    if send_res is .Err(_) {
+        st.busy = false
+        st.busy_kind = .None
+        st.app.error_msg = "Background worker busy. Please try again."
+    }
+}
+
+priv fn handle_gui_msg_async(
+    mut st: GuiState,
+    move msg: GuiMsg,
+    mut cmds: ui.Cmds<GuiMsg>,
+    self_exe: str,
+    req_sink: std.sync.Sink<JobRequest>,
+    ev_ch: std.sync.Channel<JobEvent>,
+) needs { std.sys.Fs, Portal } {
+    if msg is .TickJob {
+        st.spinner_phase = st.spinner_phase + 0.32
+        if st.spinner_phase >= 6.283185 {
+            st.spinner_phase = st.spinner_phase - 6.283185
+        }
+        loop {
+            match ev_ch.try_recv() {
+                .Ok(.Progress { pct, label, indeterminate }) => {
+                    st.busy_pct = pct
+                    st.busy_label = label
+                    st.busy_indeterminate = indeterminate
+                }
+                .Ok(.Completed { app: done_app, auto_select_usb }) => {
+                    let keep_theme = st.app.theme
+                    let keep_scale = st.app.text_scale_pct
+                    let keep_motion = st.app.reduced_motion
+                    st.app = done_app
+                    st.app.theme = keep_theme
+                    st.app.text_scale_pct = keep_scale
+                    st.app.reduced_motion = keep_motion
+                    st.busy = false
+                    st.busy_kind = .None
+                    st.busy_label = ""
+                    st.busy_pct = 0u32
+                    st.busy_indeterminate = false
+                    if auto_select_usb {
+                        auto_select_sole_usb(mut st)
+                    }
+                }
+                .Err(_) => break
+            }
+        }
+        return
+    }
+
+    if msg is .PollPortal {
+        if !st.portal_active {
+            return
+        }
+        match portal_poll_once() {
+            .Pending => ()
+            .Cancelled => {
+                st.portal_active = false
+                st.portal_target = .None
+            }
+            .Failed => {
+                st.portal_active = false
+                let target = st.portal_target
+                st.portal_target = .None
+                if target is .IsoFile {
+                    st.sheet = .IsoDetails
+                }
+                st.app.error_msg = "System file picker unavailable. Enter path directly."
+            }
+            .Picked { path } => {
+                let target = st.portal_target
+                st.portal_active = false
+                st.portal_target = .None
+                let eff = apply_picked_path(mut st, target, path)
+                enqueue_live_job(mut st, eff, self_exe, req_sink)
+            }
+        }
+        return
+    }
+
+    let (eff, portal_req) = reduce_gui_msg(mut st, msg)
+    if eff is .QuitApp {
+        if st.portal_active {
+            Portal.cancel()
+            st.portal_active = false
+        }
+        cmds.quit()
+        return
+    }
+    if !(portal_req is .None) {
+        if st.portal_active {
+            Portal.cancel()
+            st.portal_active = false
+        }
+        let dir = start_dir_for_portal(st, portal_req)
+        if portal_start_for_target(portal_req, dir) {
+            st.portal_target = portal_req
+            st.portal_active = true
+        } else {
+            if portal_req is .IsoFile {
+                st.sheet = .IsoDetails
+            }
+            st.app.error_msg = "System file picker unavailable. Enter path directly."
+        }
+        return
+    }
+    enqueue_live_job(mut st, eff, self_exe, req_sink)
+}
+
+priv fn render_shot(
+    st: GuiState,
+    out_path: str,
+) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let ui_theme = match st.app.theme {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+    }
+    let sh = ui.Window.open(
+        WIN_W,
+        WIN_H,
+        "bloot",
+        ui_theme,
+        .Headless { scale: .Retina2x, min_w_pt: WIN_W, min_h_pt: WIN_H },
+    )
+    if !sh.is_open() {
+        return false
+    }
+    defer sh.close()
+    register_plex_fonts_window(mut sh)
+
+    let scene = ui.Scene.open<GuiMsg>(2048u64, WIN_W, WIN_H)
+    scene.prefer(.Instant)
+    let kind1 = scene.step_host_with(st, mut sh, draw_gui)
+    let _ = sh.present_offscreen(mut scene, kind1, false)
+    let kind2 = scene.step_host_with(st, mut sh, draw_gui)
+    let _ = sh.present_offscreen(mut scene, kind2, false)
+    sh.screenshot(out_path)
+}
+
+pub fn demo_pop_and_bloot_devices() -> Vec<bloot_core.UsbCandidate> {
+    let base = bloot_core.sample_test_state()
+    let nvme = base.devices[0u64].device.clone()
+    let pop_usb = bloot_core.BlockDevice {
+        name: "sdb"
+        kname: "sdb"
+        path: "/dev/sdb"
+        dev_type: "disk"
+        size: 64_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "SanDisk Ultra Flair 64GB"
+        serial: "4C530001120519109352"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: [
+            bloot_core.BlockDevice {
+                name: "sdb1"
+                kname: "sdb1"
+                path: "/dev/sdb1"
+                dev_type: "part"
+                size: 3_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "iso9660"
+                label: "Pop_OS"
+                pkname: "sdb"
+                mountpoints: ["/media/sire/Pop_OS"]
+                children: []
+            },
+            bloot_core.BlockDevice {
+                name: "sdb2"
+                kname: "sdb2"
+                path: "/dev/sdb2"
+                dev_type: "part"
+                size: 60_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "ext4"
+                label: "writable"
+                pkname: "sdb"
+                mountpoints: ["/media/sire/writable"]
+                children: []
+            },
+        ]
+    }
+    let bloot_usb = bloot_core.BlockDevice {
+        name: "sdc"
+        kname: "sdc"
+        path: "/dev/sdc"
+        dev_type: "disk"
+        size: 128_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "Samsung FIT Plus 128GB"
+        serial: "AA00112233"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: [
+            bloot_core.BlockDevice {
+                name: "sdc1"
+                kname: "sdc1"
+                path: "/dev/sdc1"
+                dev_type: "part"
+                size: 536_870_912u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "vfat"
+                label: "BLOOT_EFI"
+                pkname: "sdc"
+                mountpoints: ["/media/sire/BLOOT_EFI"]
+                children: []
+            },
+            bloot_core.BlockDevice {
+                name: "sdc2"
+                kname: "sdc2"
+                path: "/dev/sdc2"
+                dev_type: "part"
+                size: 127_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "ext4"
+                label: "BLOOT_DATA"
+                pkname: "sdc"
+                mountpoints: ["/media/sire/BLOOT_DATA"]
+                children: []
+            },
+        ]
+    }
+    bloot_core.classify_usb_candidates([nvme, pop_usb, bloot_usb], bloot_core.UsbGatePolicy {})
+}
+
+priv fn render_headless_gallery(out_dir: str) -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Stdio } {
+    let mk = try std.sys.Fs.make_dir_all(out_dir)
+    if mk is .Err(_) {
+        std.sys.Stdio.eprintln("Failed to create output directory: $out_dir")
+        return 1u8
+    }
+
+    // 1. Hub Dark (Prepare mode with dead-center Prepare/Restore tabs)
+    let s1 = sample_gui_state()
+    s1.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s1.app, .SelectDevice { path: "/dev/sdb" })
+    let eff_iso = bloot_core.reduce_app_msg(mut s1.app, .InspectIso)
+    bloot_core.apply_simulated_effect(mut s1.app, eff_iso)
+    s1.app.passphrase = "secret-passphrase"
+    s1.app.passphrase_confirm = "secret-passphrase"
+    s1.app.notice = ""
+    let ok = true
+    ok = ok && render_shot(s1, std.path.join(out_dir, "hub-dark.png"))
+
+    // 2. Hub Busy Formatting (spinner + live step + 65% progress bar + Formatting... button)
+    let s_busy = sample_gui_state()
+    s_busy.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s_busy.app, .SelectDevice { path: "/dev/sdb" })
+    let eff_iso_b = bloot_core.reduce_app_msg(mut s_busy.app, .InspectIso)
+    bloot_core.apply_simulated_effect(mut s_busy.app, eff_iso_b)
+    s_busy.app.passphrase = "secret-passphrase"
+    s_busy.app.passphrase_confirm = "secret-passphrase"
+    s_busy.busy = true
+    s_busy.busy_kind = .FormatUsb
+    s_busy.busy_label = "Formatting BLOOT_DATA (ext4)..."
+    s_busy.busy_pct = 65u32
+    s_busy.busy_indeterminate = false
+    s_busy.spinner_phase = 1.2
+    ok = ok && render_shot(s_busy, std.path.join(out_dir, "hub-busy-format.png"))
+
+    // 3. Hub Light (Bloot Ready)
+    let s2 = sample_gui_state()
+    s2.app.theme = .Light
+    s2.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s2.app, .SelectDevice { path: "/dev/sdc" })
+    let eff_iso2 = bloot_core.reduce_app_msg(mut s2.app, .InspectIso)
+    bloot_core.apply_simulated_effect(mut s2.app, eff_iso2)
+    s2.app.passphrase = "secret-passphrase"
+    s2.app.passphrase_confirm = "secret-passphrase"
+    s2.app.notice = ""
+    ok = ok && render_shot(s2, std.path.join(out_dir, "hub-light.png"))
+
+    // 4. Drive Picker Sheet
+    let s3 = sample_gui_state()
+    s3.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s3.app, .SelectDevice { path: "/dev/sdb" })
+    s3.sheet = .DrivePicker
+    s3.sheet_help_open = true
+    ok = ok && render_shot(s3, std.path.join(out_dir, "drive-sheet.png"))
+
+    // 5. Files & Encryption Sheet
+    let s4 = sample_gui_state()
+    s4.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s4.app, .SelectDevice { path: "/dev/sdc" })
+    s4.sheet = .FilesPicker
+    s4.sheet_help_open = true
+    ok = ok && render_shot(s4, std.path.join(out_dir, "files-sheet.png"))
+
+    // 6. Erase Confirmation Modal
+    let s5 = sample_gui_state()
+    s5.app.devices = demo_pop_and_bloot_devices()
+    let _ = bloot_core.reduce_app_msg(mut s5.app, .SelectDevice { path: "/dev/sdb" })
+    let _ = bloot_core.reduce_app_msg(mut s5.app, .OpenEraseModal)
+    ok = ok && render_shot(s5, std.path.join(out_dir, "erase-modal.png"))
+
+    // 7. Restore Mode (dead-center Prepare/Restore tabs matching hub-dark.png!)
+    let s7 = sample_gui_state()
+    s7.app.devices = demo_pop_and_bloot_devices()
+    bloot_core.sync_usb_mount_state(mut s7.app)
+    s7.app.mode = .Restore
+    s7.app.restore_passphrase = "secret-passphrase"
+    bloot_core.apply_simulated_effect(mut s7.app, .RunRestorePreview)
+    ok = ok && render_shot(s7, std.path.join(out_dir, "restore-dark.png"))
+
+    if ok { 0u8 } else { 2u8 }
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, ui.WindowHost, bloot_core.PosixModes, bloot_core.GpgCrypto } {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, Portal, std.tasks.PoolTasks } {
+        let cli_args = std.os.args()
+        // Privileged CLI helper entrypoint (zero GUI/GPU initialization): called via pkexec.
+        if cli_args.len() >= 5u64 && cli_args[0u64] == "--privileged-usb-init" {
+            return provide { bloot_core.PosixModes } {
+                run_privileged_usb_init_cli(PrivInitArgs {
+                    device_path: cli_args[1u64].clone()
+                    confirm_basename: cli_args[2u64].clone()
+                    uid_str: cli_args[3u64].clone()
+                    gid_str: cli_args[4u64].clone()
+                })
+            }
+        }
+        if cli_args.len() >= 2u64 && cli_args[0u64] == "--headless-render" {
+            return render_headless_gallery(cli_args[1u64])
+        }
+
         let home = match std.sys.Env.var("HOME") {
             .Some(v) => v
             .None => "/home/user"
         }
-        let state = bloot_core.default_app_state(home)
-        bloot_core.execute_live_effect(mut state, .RefreshDevices)
-        bloot_core.execute_live_effect(mut state, .LoadBrowserDir)
-        ui.app.run(
-            "bloot - Single-USB Linux Migration",
-            1040.0,
-            720.0,
-            move state,
-            draw_gui,
-            on_gui_msg_live,
-        )
+        let self_exe = match try std.sys.Fs.read_link("/proc/self/exe") {
+            .Ok(p) => p
+            .Err(e) => {
+                std.sys.Stdio.eprintln("Warning: could not resolve /proc/self/exe ($e)")
+                ""
+            }
+        }
+
+        let state = default_gui_state(home)
+        if Portal.color_scheme() == 2i32 {
+            state.app.theme = .Light
+        }
+
+        // Load initial folder listing synchronously (fast local dir read) and scan USB drives off-thread.
+        provide { bloot_core.PosixModes, bloot_core.GpgCrypto } {
+            bloot_core.execute_live_effect(mut state.app, .LoadBrowserDir)
+        }
+
+        let req_ch = std.sync.Channel.unbounded<JobRequest>()
+        let ev_ch = std.sync.Channel.unbounded<JobEvent>()
+        let req_sink = req_ch.sink()
+        let ev_sink = ev_ch.sink()
+
+        enqueue_live_job(mut state, .RefreshDevices, self_exe, req_sink)
+
+        let open_errs: u64 = 0u64
+        scope {
+            let worker = fork {
+                provide { std.sys.Env.Snapshot, bloot_core.PosixModes } {
+                    run_live_worker(req_ch, ev_sink)
+                }
+            }
+
+            let r = ui.app.Runner.open<ui.app.Main, GuiMsg>()
+            defer r.close()
+            register_plex_fonts_runner(mut r)
+
+            while r.next(
+                mut state,
+                |s, mut sh| {
+                    let ui_theme = match s.app.theme {
+                        .Dark => ui.tokens.Theme.Dark
+                        .Light => ui.tokens.Theme.Light
+                    }
+                    let mot = if s.app.reduced_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full }
+                    sh.window_with(
+                        ui.app.MAIN,
+                        "bloot",
+                        ui.app.WindowSpec {
+                            kind: .Standard {
+                                initial_size: ui.Size { w: WIN_W, h: WIN_H }
+                                min: .Some(ui.Size { w: WIN_W, h: WIN_H })
+                            }
+                            theme: ui_theme
+                            motion: mot
+                            capacity: 2048u64
+                        },
+                    )
+                    if s.portal_active {
+                        sh.every("portal", std.time.millis(50i64), .PollPortal)
+                    }
+                    if s.busy {
+                        sh.every("job_tick", std.time.millis(33i64), .TickJob)
+                    }
+                },
+                |_win, s, mut v| {
+                    draw_gui(s, mut v)
+                },
+                |mut s, move msg, mut cmds| {
+                    handle_gui_msg_async(mut s, move msg, mut cmds, self_exe, req_sink, ev_ch)
+                },
+            ) {}
+
+            if state.portal_active {
+                Portal.cancel()
+            }
+            open_errs = r.open_error_count()
+
+            std.sync.Sink.close(req_sink)
+            let _ = std.tasks.Task.join_ok(move worker)
+        }
+        std.sync.Sink.release(move req_sink)
+        std.sync.Sink.release(move ev_sink)
+        std.sync.Channel.release(move req_ch)
+        std.sync.Channel.release(move ev_ch)
+        if open_errs > 0u64 { 2u8 } else { 0u8 }
     }
 }
