@@ -1,0 +1,145 @@
+namespace bloot_gui
+
+@derive(Eq, Show, Copy)
+pub enum PortalTarget {
+    None
+    IsoFile
+    BackupOutDir
+    SourceHomeDir
+    RestoreBackupDir
+    RestoreTargetHome
+}
+
+@derive(Eq, Show)
+pub enum PortalPollResult {
+    Pending
+    Cancelled
+    Failed
+    Picked { path: str }
+}
+
+pub extern service Portal {
+    fn start_open(
+        directory: i32,
+        title: [u8],
+        accept: [u8],
+        filter_name: [u8],
+        filter_glob: [u8],
+        folder: [u8],
+    ) -> i32 = "bloot_portal_start_open"
+
+    fn poll(mut out: [u8]) -> i64 = "bloot_portal_poll"
+
+    fn cancel() = "bloot_portal_cancel"
+
+    fn color_scheme() -> i32 = "bloot_portal_color_scheme"
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        return .Some(b - '0')
+    }
+    if b >= 'a' && b <= 'f' {
+        return .Some(b - 'a' + 10u8)
+    }
+    if b >= 'A' && b <= 'F' {
+        return .Some(b - 'A' + 10u8)
+    }
+    .None
+}
+
+/// Converts a portal `file://` URI into a local filesystem path, percent-decoding `%XX` escapes.
+pub fn decode_file_uri(uri: str) -> str {
+    let trimmed = uri.trim()
+    let raw = if trimmed.starts_with("file://localhost/") {
+        trimmed[16u64..trimmed.len()].clone()
+    } else if trimmed.starts_with("file://") {
+        trimmed[7u64..trimmed.len()].clone()
+    } else {
+        trimmed.clone()
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        let b = raw.byte(i)
+        if b == '%' && i + 2u64 < n {
+            let hi = hex_nibble(raw.byte(i + 1u64))
+            let lo = hex_nibble(raw.byte(i + 2u64))
+            if hi is .Some(h) && lo is .Some(l) {
+                bytes.push_byte((h << 4u8) | l)
+                i += 3u64
+                continue
+            }
+        }
+        bytes.push_byte(b)
+        i += 1u64
+    }
+    bytes.to_str() catch { std.Malformed { .. } => raw.clone() }
+}
+
+pub fn portal_start_for_target(target: PortalTarget, start_dir: str) -> bool needs { Portal } {
+    let folder = start_dir.trim()
+    let rc = match target {
+        .IsoFile => Portal.start_open(
+            0i32,
+            "Select Linux ISO",
+            "Select",
+            "Linux Disk Images (*.iso)",
+            "*.iso",
+            folder,
+        )
+        .BackupOutDir => Portal.start_open(
+            1i32,
+            "Choose Backup Destination",
+            "Select Folder",
+            "",
+            "",
+            folder,
+        )
+        .SourceHomeDir => Portal.start_open(
+            1i32,
+            "Choose Source Folder",
+            "Select Folder",
+            "",
+            "",
+            folder,
+        )
+        .RestoreBackupDir => Portal.start_open(
+            1i32,
+            "Select Backup Folder",
+            "Select Folder",
+            "",
+            "",
+            folder,
+        )
+        .RestoreTargetHome => Portal.start_open(
+            1i32,
+            "Select Target Home Folder",
+            "Select Folder",
+            "",
+            "",
+            folder,
+        )
+        .None => -2i32
+    }
+    rc == 0i32
+}
+
+pub fn portal_poll_once() -> PortalPollResult needs { Portal } {
+    let buf = Vec.filled<u8>(4096u64, 0u8)
+    let n = Portal.poll(mut buf.items.slice_mut(0u64, 4096u64))
+    if n == 0i64 {
+        return .Pending
+    }
+    if n == -1i64 {
+        return .Cancelled
+    }
+    if n < 0i64 {
+        return .Failed
+    }
+    let ulen = n.to_u64()
+    let capped = if ulen > 4096u64 { 4096u64 } else { ulen }
+    let raw = std.text.from_utf8_slice(buf.view_of()[0u64..capped]) catch { std.Malformed { .. } => return .Failed }
+    .Picked { path: decode_file_uri(raw) }
+}
