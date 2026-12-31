@@ -1,0 +1,662 @@
+namespace bloot_core
+
+pub struct RestoreOptions {
+    pub backup_dir: str
+    pub target_home: str
+    pub secret: str
+    pub timestamp: str
+    pub work_dir: str = ""
+    pub dry_run: bool = false
+    pub max_uncompressed_bytes: u64 = 0u64
+    pub verify_before_extract: bool = true
+}
+
+@derive(Eq, Show)
+pub struct RestorePlanItem {
+    pub rel_path: str
+    pub kind: EntryKind
+    pub size: u64
+    pub conflict: bool
+    pub replaced_path: str
+    pub mode_hardened: bool
+    pub target_mode: u32
+}
+
+@derive(Eq, Show)
+pub struct RestoreReport {
+    pub dry_run: bool
+    pub replaced_root: str
+    pub items: Vec<RestorePlanItem>
+    pub files_restored: u64
+    pub dirs_restored: u64
+    pub symlinks_restored: u64
+    pub conflicts_moved: u64
+    pub ssh_modes_hardened: u64
+}
+
+priv struct RestoreDirMode {
+    path: str
+    mode: u32
+}
+
+priv struct ActiveRestoreFile {
+    rel_path: str
+    abs_path: str
+    tmp_path: str
+    parent_dir: str
+    mode: u32
+    expected_size: u64
+    expected_sha256: Option<str>
+    written: u64
+    hasher: std.crypto.Sha256
+}
+
+priv fn replaced_root_for(target_home: str, timestamp: str) -> str {
+    let ts = if timestamp.is_empty() { "backup" } else { timestamp.clone() }
+    std.path.join(std.path.join(target_home, "bloodboot-replaced"), ts)
+}
+
+priv fn entry_kind_to_tar_kind(k: EntryKind) -> tar.Kind {
+    match k {
+        EntryKind.File => tar.Kind.Regular
+        EntryKind.Dir => tar.Kind.Directory
+        EntryKind.Symlink => tar.Kind.Symlink
+    }
+}
+
+priv fn path_exists_lstat(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { BlootError } {
+    let res = try std.sys.Fs.lstat(path)
+    match res {
+        .Ok(st) => .Some(st.kind)
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail BlootError.Io { err: e }
+            }
+        }
+    }
+}
+
+priv fn pick_unique_replaced_path(base_dst: str) -> str needs { std.sys.Fs } fails { BlootError } {
+    if path_exists_lstat(base_dst)?.is_none() {
+        return base_dst.clone()
+    }
+    let idx: u64 = 1u64
+    loop {
+        let cand = "$base_dst.$idx"
+        if path_exists_lstat(cand)?.is_none() {
+            return cand
+        }
+        idx += 1u64
+    }
+}
+
+priv struct ConflictTarget {
+    target_home: str
+    replaced_root: str
+    timestamp: str
+}
+
+priv fn parent_or(path: str, fallback: str) -> str {
+    std.path.parent(path) catch {
+        NotFound => fallback.clone()
+    }
+}
+
+priv fn move_conflict_aside(
+    ctx: ConflictTarget,
+    rel_path: str,
+    abs_path: str,
+) -> str needs { std.sys.Fs } fails { BlootError } {
+    let ts = if ctx.timestamp.is_empty() { "backup" } else { ctx.timestamp.clone() }
+    ensure_safe_parent_dirs(ctx.target_home, "bloodboot-replaced/$ts/$rel_path")?
+    let desired = std.path.join(ctx.replaced_root, rel_path)
+    let final_dst = pick_unique_replaced_path(desired)?
+    std.sys.Fs.rename(abs_path, final_dst) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let dst_parent = parent_or(final_dst, ctx.replaced_root)
+    let src_parent = parent_or(abs_path, ctx.target_home)
+    sync_dir_path(dst_parent)?
+    sync_dir_path(src_parent)?
+    final_dst
+}
+
+pub fn preview_restore(opts: RestoreOptions) -> RestoreReport needs { std.sys.Fs, CryptoCodec } fails { BlootError } {
+    if opts.verify_before_extract {
+        let _ = run_verify(VerifyOptions {
+            backup_dir: opts.backup_dir.clone()
+            secret: opts.secret.clone()
+            work_dir: opts.work_dir.clone()
+            drop_cache: false
+            max_uncompressed_bytes: opts.max_uncompressed_bytes
+        })?
+    }
+    let man_path = std.path.join(opts.backup_dir, "manifest.txt")
+    let man_text = std.sys.Fs.read_text(man_path) catch {
+        std.sys.IoError { kind, path: ep } => fail BlootError.Io { err: std.sys.IoError { kind: kind, path: ep } }
+        std.Malformed { at } => fail BlootError.Utf8 { err: std.Malformed { at: at } }
+    }
+    let manifest = parse_manifest(man_text)?
+    let replaced_root = replaced_root_for(opts.target_home, opts.timestamp)
+
+    let items: Vec<RestorePlanItem> = []
+    let files: u64 = 0u64
+    let dirs: u64 = 0u64
+    let links: u64 = 0u64
+    let conflicts: u64 = 0u64
+    let hardened_cnt: u64 = 0u64
+
+    for me in manifest.entries {
+        let abs_path = std.path.join(opts.target_home, me.path)
+        let existing = path_exists_lstat(abs_path)?
+        let is_conflict = match me.kind {
+            EntryKind.Dir => {
+                match existing {
+                    .Some(std.sys.FileKind.Dir) => false
+                    .Some(_) => true
+                    .None => false
+                }
+            }
+            _ => existing.is_some()
+        }
+        let (target_mode, hardened) = effective_restore_mode(me.path, entry_kind_to_tar_kind(me.kind), me.mode)
+        let replaced_path = if is_conflict { std.path.join(replaced_root, me.path) } else { "" }
+        if is_conflict {
+            conflicts += 1u64
+        }
+        if hardened {
+            hardened_cnt += 1u64
+        }
+        match me.kind {
+            EntryKind.File => files += 1u64
+            EntryKind.Dir => dirs += 1u64
+            EntryKind.Symlink => links += 1u64
+        }
+        items.push(RestorePlanItem {
+            rel_path: me.path.clone()
+            kind: me.kind
+            size: me.size
+            conflict: is_conflict
+            replaced_path: replaced_path
+            mode_hardened: hardened
+            target_mode: target_mode
+        })
+    }
+
+    RestoreReport {
+        dry_run: true
+        replaced_root: replaced_root
+        items: items
+        files_restored: files
+        dirs_restored: dirs
+        symlinks_restored: links
+        conflicts_moved: conflicts
+        ssh_modes_hardened: hardened_cnt
+    }
+}
+
+priv fn drain_extract_reader(
+    mut reader: tar.Reader,
+    target_home: str,
+    replaced_root: str,
+    timestamp: str,
+    expected_map: Map<str, ManifestEntry>,
+    has_manifest: bool,
+    mut active_fd: Option<std.os.Fd>,
+    mut active_file: Option<ActiveRestoreFile>,
+    mut temp_counter: u64,
+    mut dir_modes: Vec<RestoreDirMode>,
+    mut report: RestoreReport,
+) -> bool needs { std.sys.Fs, FileModes } fails { BlootError } {
+    let conflict_ctx = ConflictTarget {
+        target_home: target_home.clone()
+        replaced_root: replaced_root.clone()
+        timestamp: timestamp.clone()
+    }
+    loop {
+        let step = reader.next() catch {
+            e => fail BlootError.Tar { err: e }
+        }
+        match step {
+            tar.Step.NeedMore => return false
+            tar.Step.End => return true
+            tar.Step.Entry { header } => {
+                validate_rel_path(header.path)?
+                if header.kind == tar.Kind.Hardlink {
+                    fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                }
+                assert_no_symlink_ancestors(target_home, header.path)?
+                let abs_path = std.path.join(target_home, header.path)
+                let (final_mode, hardened) = effective_restore_mode(header.path, header.kind, header.mode)
+                let expected_sha: Option<str> = if has_manifest {
+                    let .Some(me) = expected_map.lookup(header.path) else {
+                        fail BlootError.UnexpectedEntry { path: header.path }
+                    }
+                    if me.kind == EntryKind.File { .Some(me.sha256) } else { .None }
+                } else {
+                    .None
+                }
+
+                match header.kind {
+                    tar.Kind.Directory => {
+                        ensure_safe_parent_dirs(target_home, header.path)?
+                        let existing = path_exists_lstat(abs_path)?
+                        let conflict = false
+                        let replaced_path = ""
+                        match existing {
+                            .Some(std.sys.FileKind.Dir) => ()
+                            .Some(_) => {
+                                replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                                conflict = true
+                                report.conflicts_moved += 1u64
+                                std.sys.Fs.create_dir_mode(abs_path, 0o700u32) catch {
+                                    e => fail BlootError.Io { err: e }
+                                }
+                            }
+                            .None => {
+                                std.sys.Fs.create_dir_mode(abs_path, 0o700u32) catch {
+                                    e => fail BlootError.Io { err: e }
+                                }
+                            }
+                        }
+                        dir_modes.push(RestoreDirMode { path: abs_path, mode: final_mode })
+                        report.dirs_restored += 1u64
+                        if hardened {
+                            report.ssh_modes_hardened += 1u64
+                        }
+                        report.items.push(RestorePlanItem {
+                            rel_path: header.path
+                            kind: EntryKind.Dir
+                            size: 0u64
+                            conflict: conflict
+                            replaced_path: replaced_path
+                            mode_hardened: hardened
+                            target_mode: final_mode
+                        })
+                    }
+                    tar.Kind.Symlink => {
+                        validate_symlink_target(header.path, header.link)?
+                        ensure_safe_parent_dirs(target_home, header.path)?
+                        let existing = path_exists_lstat(abs_path)?
+                        let conflict = false
+                        let replaced_path = ""
+                        if existing.is_some() {
+                            replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                            conflict = true
+                            report.conflicts_moved += 1u64
+                        }
+                        std.sys.Fs.symlink(header.link, abs_path) catch {
+                            e => fail BlootError.Io { err: e }
+                        }
+                        let parent = parent_or(abs_path, target_home)
+                        sync_dir_path(parent)?
+                        report.symlinks_restored += 1u64
+                        report.items.push(RestorePlanItem {
+                            rel_path: header.path
+                            kind: EntryKind.Symlink
+                            size: 0u64
+                            conflict: conflict
+                            replaced_path: replaced_path
+                            mode_hardened: false
+                            target_mode: 0o777u32
+                        })
+                    }
+                    tar.Kind.Regular => {
+                        ensure_safe_parent_dirs(target_home, header.path)?
+                        let existing = path_exists_lstat(abs_path)?
+                        let conflict = false
+                        let replaced_path = ""
+                        if existing.is_some() {
+                            replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                            conflict = true
+                            report.conflicts_moved += 1u64
+                        }
+                        let parent = parent_or(abs_path, target_home)
+                        temp_counter += 1u64
+                        let tmp_path = std.path.join(parent, ".bloot-restore-$temp_counter.tmp")
+                        remove_quiet(tmp_path)
+                        let os_tmp = std.path.OsPath.from_str(tmp_path)
+                        let fd = std.sys.Fs.open_mode_os(os_tmp, std.sys.OpenHow.ReadWriteCreateNew, 0o600u32) catch {
+                            e => fail BlootError.Io { err: e }
+                        }
+                        let prev = std.mem.replace(mut active_fd, .Some(move fd))
+                        close_opt_fd_or_fail(move prev, .None)?
+                        active_file = .Some(ActiveRestoreFile {
+                            rel_path: header.path.clone()
+                            abs_path: abs_path
+                            tmp_path: tmp_path
+                            parent_dir: parent
+                            mode: final_mode
+                            expected_size: header.size
+                            expected_sha256: expected_sha
+                            written: 0u64
+                            hasher: std.crypto.Sha256.new()
+                        })
+                        if hardened {
+                            report.ssh_modes_hardened += 1u64
+                        }
+                        report.items.push(RestorePlanItem {
+                            rel_path: header.path
+                            kind: EntryKind.File
+                            size: header.size
+                            conflict: conflict
+                            replaced_path: replaced_path
+                            mode_hardened: hardened
+                            target_mode: final_mode
+                        })
+                    }
+                    tar.Kind.Hardlink => {
+                        fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                    }
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if active_fd is .Some(fd) {
+                    let slice = reader.buffer()[at..at + len]
+                    std.sys.Fs.write_all(fd, slice) catch {
+                        e => fail BlootError.Io { err: e }
+                    }
+                    if std.mem.replace(mut active_file, .None) is .Some(cur_af) {
+                        let next_af = cur_af
+                        next_af.hasher.update(slice)
+                        next_af.written += len
+                        active_file = .Some(next_af)
+                    }
+                }
+            }
+            tar.Step.EntryEnd => {
+                match move std.mem.replace(mut active_fd, .None) {
+                    .Some(fd) => {
+                        let af_opt = std.mem.replace(mut active_file, .None)
+                        let .Some(af) = af_opt else {
+                            close_fd_or_fail(move fd, .None)?
+                            continue
+                        }
+                        let finish_err: Option<BlootError> = .None
+                        if af.written != af.expected_size {
+                            finish_err = .Some(BlootError.ManifestMismatch {
+                                path: af.rel_path.clone()
+                                detail: "restored file size mismatch"
+                            })
+                        }
+                        if finish_err.is_none() {
+                            if af.expected_sha256 is .Some(want_hex) {
+                                let digest = af.hasher.finish()
+                                let got_hex = std.enc.hex_32(digest)
+                                if got_hex != want_hex {
+                                    finish_err = .Some(BlootError.ManifestMismatch {
+                                        path: af.rel_path.clone()
+                                        detail: "restored file sha256 mismatch"
+                                    })
+                                }
+                            }
+                        }
+                        if finish_err.is_none() {
+                            FileModes.chmod_fd(fd, af.mode) catch {
+                                e => finish_err = .Some(e)
+                            }
+                        }
+                        if finish_err.is_none() {
+                            std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch {
+                                e => finish_err = .Some(BlootError.Io { err: e })
+                            }
+                        }
+                        let close_res = try close_fd_or_fail(move fd, move finish_err)
+                        if close_res is .Err(e) {
+                            remove_quiet(af.tmp_path)
+                            fail e
+                        }
+                        std.sys.Fs.rename(af.tmp_path, af.abs_path) catch {
+                            e => {
+                                remove_quiet(af.tmp_path)
+                                fail BlootError.Io { err: e }
+                            }
+                        }
+                        sync_dir_path(af.parent_dir)?
+                        report.files_restored += 1u64
+                    }
+                    .None => ()
+                }
+            }
+        }
+    }
+}
+
+pub fn extract_tar_zst_safe(
+    tar_zst_path: str,
+    target_home: str,
+    timestamp: str,
+    expected_manifest: Option<Manifest>,
+    max_uncompressed_bytes: u64,
+) -> RestoreReport needs { std.sys.Fs, FileModes } fails { BlootError } {
+    std.sys.Fs.make_dir_all(target_home) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let expected_map = Map.new<str, ManifestEntry>()
+    let has_manifest = false
+    let base_cap: u64 = std.compress.zstd.DEFAULT_MAX_OUT
+    if expected_manifest is .Some(m) {
+        has_manifest = true
+        base_cap = manifest_tar_cap(m)
+        for me in m.entries {
+            expected_map.insert(me.path.clone(), me.clone())
+        }
+    }
+    let cap: u64 = if max_uncompressed_bytes > 0u64 {
+        if has_manifest && max_uncompressed_bytes > base_cap {
+            base_cap
+        } else {
+            max_uncompressed_bytes
+        }
+    } else {
+        base_cap
+    }
+
+    let dec_opts = std.compress.zstd.DecodeOptions {
+        max_out: cap
+        max_window: 8_388_608u64
+        reject_large_window: true
+    }
+    let dec = std.compress.zstd.Decoder.with_options(dec_opts)
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let in_fd = std.sys.Fs.open(tar_zst_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+
+    let replaced_root = replaced_root_for(target_home, timestamp)
+    let report = RestoreReport {
+        dry_run: false
+        replaced_root: replaced_root.clone()
+        items: []
+        files_restored: 0u64
+        dirs_restored: 0u64
+        symlinks_restored: 0u64
+        conflicts_moved: 0u64
+        ssh_modes_hardened: 0u64
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let plain_buf: Vec<u8> = []
+    let active_fd: Option<std.os.Fd> = .None
+    let active_file: Option<ActiveRestoreFile> = .None
+    let temp_counter: u64 = 0u64
+    let dir_modes: Vec<RestoreDirMode> = []
+    let total_decoded: u64 = 0u64
+    let finished = false
+    let loop_err: Option<BlootError> = .None
+
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                loop_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        plain_buf.clear()
+        dec.push(chunk.view_of(), mut plain_buf) catch {
+            e => {
+                if e == std.compress.zstd.Error.OutputTooLarge {
+                    loop_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+                } else {
+                    loop_err = .Some(BlootError.ZstdDecode { err: e })
+                }
+                break
+            }
+        }
+        if !plain_buf.is_empty() {
+            total_decoded += plain_buf.len()
+            if total_decoded > cap {
+                loop_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+                break
+            }
+            reader.push(plain_buf.view_of())
+            if finished {
+                reader.expect_end() catch {
+                    _ => {
+                        loop_err = .Some(BlootError.TrailingData { path: tar_zst_path.clone() })
+                        break
+                    }
+                }
+            } else {
+                let done = drain_extract_reader(
+                    mut reader,
+                    target_home,
+                    replaced_root,
+                    timestamp,
+                    expected_map,
+                    has_manifest,
+                    mut active_fd,
+                    mut active_file,
+                    mut temp_counter,
+                    mut dir_modes,
+                    mut report,
+                ) catch {
+                    e => {
+                        loop_err = .Some(e)
+                        break
+                    }
+                }
+                if done {
+                    finished = true
+                }
+            }
+        }
+    }
+
+    let in_close = try std.sys.Fs.close(move in_fd)
+    let op_err: Option<BlootError> = move loop_err
+    if op_err.is_none() {
+        if in_close is .Err(e) {
+            op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+
+    plain_buf.clear()
+    if op_err.is_none() {
+        let _ = std.compress.zstd.Decoder.finish(move dec, mut plain_buf) catch {
+            e => {
+                if e == std.compress.zstd.Error.OutputTooLarge {
+                    op_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+                } else {
+                    op_err = .Some(BlootError.ZstdDecode { err: e })
+                }
+                0u64
+            }
+        }
+    }
+    if op_err.is_none() {
+        if !plain_buf.is_empty() {
+            total_decoded += plain_buf.len()
+            if total_decoded > cap {
+                op_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+            } else {
+                reader.push(plain_buf.view_of())
+            }
+        }
+    }
+    if op_err.is_none() {
+        reader.finish()
+        if !finished {
+            let done = drain_extract_reader(
+                mut reader,
+                target_home,
+                replaced_root,
+                timestamp,
+                expected_map,
+                has_manifest,
+                mut active_fd,
+                mut active_file,
+                mut temp_counter,
+                mut dir_modes,
+                mut report,
+            ) catch {
+                e => {
+                    op_err = .Some(e)
+                    false
+                }
+            }
+            finished = done
+        }
+    }
+    if op_err.is_none() && !finished {
+        op_err = .Some(BlootError.Tar { err: tar.Error.Truncated { at: reader.offset() } })
+    }
+    if op_err.is_none() {
+        reader.expect_end() catch {
+            _ => op_err = .Some(BlootError.TrailingData { path: tar_zst_path.clone() })
+        }
+    }
+
+    if active_file is .Some(af) {
+        remove_quiet(af.tmp_path)
+    }
+    close_opt_fd_or_fail(move active_fd, move op_err)?
+
+    // Apply directory modes deepest-first so read-only parent dirs never block child creation.
+    let i = dir_modes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if dir_modes.get_view(i) is .Some(rec) {
+            FileModes.chmod_path_nofollow(rec.path, rec.mode)?
+        }
+    }
+
+    report
+}
+
+pub fn run_restore(opts: RestoreOptions) -> RestoreReport needs { std.sys.Fs, CryptoCodec, FileModes } fails { BlootError } {
+    if opts.dry_run {
+        return preview_restore(opts)?
+    }
+    if opts.verify_before_extract {
+        let _ = run_verify(VerifyOptions {
+            backup_dir: opts.backup_dir.clone()
+            secret: opts.secret.clone()
+            work_dir: opts.work_dir.clone()
+            drop_cache: false
+            max_uncompressed_bytes: opts.max_uncompressed_bytes
+        })?
+    }
+    let man_path = std.path.join(opts.backup_dir, "manifest.txt")
+    let man_text = std.sys.Fs.read_text(man_path) catch {
+        std.sys.IoError { kind, path: ep } => fail BlootError.Io { err: std.sys.IoError { kind: kind, path: ep } }
+        std.Malformed { at } => fail BlootError.Utf8 { err: std.Malformed { at: at } }
+    }
+    let manifest = parse_manifest(man_text)?
+    let arc_path = std.path.join(opts.backup_dir, manifest.archive_name)
+
+    let work_base = if opts.work_dir.is_empty() { opts.target_home.clone() } else { opts.work_dir.clone() }
+    std.sys.Fs.make_dir_all(work_base) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let dec_tmp = std.path.join(work_base, ".bloot-restore-stage.tar.zst.tmp")
+    defer remove_quiet(dec_tmp)
+
+    CryptoCodec.decrypt_file(arc_path, dec_tmp, opts.secret)?
+    extract_tar_zst_safe(dec_tmp, opts.target_home, opts.timestamp, .Some(manifest), opts.max_uncompressed_bytes)?
+}

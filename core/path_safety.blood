@@ -1,0 +1,171 @@
+namespace bloot_core
+
+priv const MAX_REL_PATH_BYTES: u64 = 4096u64
+
+priv fn has_nul_byte(s: str) -> bool {
+    let bs: [u8] = s
+    for i in 0..bs.len {
+        if bs[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn validate_rel_path(p: str) fails { BlootError } {
+    if p.is_empty() || p.len() > MAX_REL_PATH_BYTES || p.starts_with("/") || p.ends_with("/") || p.contains("\\") || has_nul_byte(p) {
+        fail BlootError.UnsafePath { path: p.clone() }
+    }
+    let parts = p.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." || part == ".." {
+            fail BlootError.UnsafePath { path: p.clone() }
+        }
+    }
+}
+
+pub fn validate_symlink_target(link_path: str, target: str) fails { BlootError } {
+    validate_rel_path(link_path)?
+    if target.is_empty() || target.len() > MAX_REL_PATH_BYTES || target.starts_with("/") || target.contains("\\") || has_nul_byte(target) {
+        fail BlootError.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
+    }
+    let link_parts = link_path.split("/")
+    let depth: i64 = if link_parts.len() > 0 { link_parts.len().to_i64() - 1 } else { 0 }
+    let target_parts = target.split("/")
+    for part in target_parts {
+        if part == ".." {
+            depth -= 1
+            if depth < 0 {
+                fail BlootError.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
+            }
+        } else if !part.is_empty() && part != "." {
+            depth += 1
+        }
+    }
+}
+
+pub fn sanitize_mode(mode: u32) -> u32 {
+    mode & 0o777u32
+}
+
+priv fn path_basename(rel_path: str) -> str {
+    let parts = rel_path.split("/")
+    if parts.is_empty() {
+        return ""
+    }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn is_ssh_private_key_path(rel_path: str) -> bool {
+    if !rel_path.starts_with(".ssh/") {
+        return false
+    }
+    let base = path_basename(rel_path)
+    if base.ends_with(".pub") {
+        return false
+    }
+    if base.starts_with("id_") || base.ends_with(".pem") || base.ends_with(".key") || base == "identity" || base == "config" {
+        return true
+    }
+    false
+}
+
+pub fn effective_restore_mode(rel_path: str, kind: tar.Kind, raw_mode: u32) -> (u32, bool) {
+    let clean = sanitize_mode(raw_mode)
+    let stripped = clean != raw_mode
+    match kind {
+        tar.Kind.Directory => {
+            if rel_path == ".ssh" {
+                let locked: u32 = 0o700u32
+                return (locked, stripped || clean != locked)
+            }
+            if rel_path.starts_with(".ssh/") {
+                let locked = clean & 0o700u32
+                let final_m = if locked == 0u32 { 0o700u32 } else { locked }
+                return (final_m, stripped || clean != final_m)
+            }
+            (clean, stripped)
+        }
+        tar.Kind.Regular => {
+            if is_ssh_private_key_path(rel_path) {
+                let locked: u32 = 0o600u32
+                return (locked, stripped || clean != locked)
+            }
+            if rel_path.starts_with(".ssh/") {
+                let base = path_basename(rel_path)
+                if base.ends_with(".pub") {
+                    let capped = clean & 0o644u32
+                    return (capped, stripped || clean != capped)
+                }
+                let locked = clean & 0o700u32
+                return (locked, stripped || clean != locked)
+            }
+            (clean, stripped)
+        }
+        tar.Kind.Symlink => (0o777u32, false)
+        tar.Kind.Hardlink => (clean, stripped)
+    }
+}
+
+pub fn assert_no_symlink_ancestors(root_dir: str, rel_path: str) needs { std.sys.Fs } fails { BlootError } {
+    validate_rel_path(rel_path)?
+    let parts = rel_path.split("/")
+    if parts.len() <= 1 {
+        return
+    }
+    let cur = root_dir.clone()
+    let ancestor_rel = ""
+    for i in 0..(parts.len() - 1) {
+        let seg = parts[i].clone()
+        cur = std.path.join(cur, seg)
+        ancestor_rel = if ancestor_rel.is_empty() { seg } else { std.path.join(ancestor_rel, seg) }
+        let st_res = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                if st.kind == std.sys.FileKind.Symlink {
+                    fail BlootError.SymlinkAncestor { path: rel_path.clone(), ancestor: ancestor_rel }
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    return
+                }
+                fail BlootError.Io { err: e }
+            }
+        }
+    }
+}
+
+pub fn ensure_safe_parent_dirs(root_dir: str, rel_path: str) needs { std.sys.Fs } fails { BlootError } {
+    validate_rel_path(rel_path)?
+    let parts = rel_path.split("/")
+    if parts.len() <= 1 {
+        return
+    }
+    let cur = root_dir.clone()
+    let ancestor_rel = ""
+    for i in 0..(parts.len() - 1) {
+        let seg = parts[i].clone()
+        cur = std.path.join(cur, seg)
+        ancestor_rel = if ancestor_rel.is_empty() { seg } else { std.path.join(ancestor_rel, seg) }
+        let st_res = try std.sys.Fs.lstat(cur)
+        match st_res {
+            .Ok(st) => {
+                match st.kind {
+                    std.sys.FileKind.Dir => ()
+                    std.sys.FileKind.Symlink => fail BlootError.SymlinkAncestor { path: rel_path.clone(), ancestor: ancestor_rel }
+                    _ => fail BlootError.UnsafePath { path: ancestor_rel }
+                }
+            }
+            .Err(e) => {
+                if e.kind == std.sys.IoKind.NotFound {
+                    std.sys.Fs.create_dir_mode(cur, 0o700u32) catch {
+                        ce => fail BlootError.Io { err: ce }
+                    }
+                } else {
+                    fail BlootError.Io { err: e }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,734 @@
+namespace bloot_core
+
+priv fn compress_tar_bytes_to_file(raw_tar: [u8], out_path: str) needs { std.sys.Fs } fails { std.sys.IoError, std.compress.zstd.EncodeError } {
+    let enc = std.compress.zstd.Encoder.with_options(std.compress.zstd.EncodeOptions {
+        window_log: 14
+        checksum: true
+        content_size: .None
+    })
+    let zst_buf: Vec<u8> = []
+    enc.push(raw_tar, mut zst_buf)
+    std.compress.zstd.Encoder.finish(move enc, mut zst_buf)?
+    std.sys.Fs.write(out_path, zst_buf)?
+}
+
+priv fn set_vec_byte(mut v: Vec<u8>, idx: u64, val: u8) {
+    let s = v.items.slice_mut(idx, idx + 1u64)
+    s[0] = val
+}
+
+priv fn make_raw_ustar_special_block(name: str, typeflag: u8) -> Vec<u8> {
+    let block = Vec.filled<u8>(512u64, 0u8)
+    let name_bytes: [u8] = name
+    for i in 0..name_bytes.len {
+        set_vec_byte(mut block, i, name_bytes[i])
+    }
+    // Mode "0000644\0" at offset 100
+    let mode_s = std.bytes.of_str("0000644")
+    for i in 0..mode_s.len() {
+        set_vec_byte(mut block, 100u64 + i, mode_s[i])
+    }
+    // UID/GID "0000000\0" at 108, 116; size "00000000000\0" at 124; mtime at 136
+    let z7 = std.bytes.of_str("0000000")
+    for i in 0..z7.len() {
+        set_vec_byte(mut block, 108u64 + i, z7[i])
+        set_vec_byte(mut block, 116u64 + i, z7[i])
+    }
+    let z11 = std.bytes.of_str("00000000000")
+    for i in 0..z11.len() {
+        set_vec_byte(mut block, 124u64 + i, z11[i])
+        set_vec_byte(mut block, 136u64 + i, z11[i])
+    }
+    // Checksum field (148..156) filled with spaces for calculation
+    for i in 148u64..156u64 {
+        set_vec_byte(mut block, i, 32u8)
+    }
+    // Typeflag at 156 ('6' = FIFO, '3' = char device)
+    set_vec_byte(mut block, 156u64, typeflag)
+    // USTAR magic "ustar\0" at 257 and version "00" at 263
+    let magic = std.bytes.of_str("ustar")
+    for i in 0..magic.len() {
+        set_vec_byte(mut block, 257u64 + i, magic[i])
+    }
+    set_vec_byte(mut block, 263u64, 48u8)
+    set_vec_byte(mut block, 264u64, 48u8)
+
+    let sum: u64 = 0u64
+    for i in 0u64..512u64 {
+        sum += block[i].to_u64()
+    }
+    // Write 6-digit octal checksum + NUL + space at 148..156
+    let csum = sum
+    let j: u64 = 6u64
+    while j > 0u64 {
+        j -= 1u64
+        let digit = ((csum % 8u64) + 48u64).to_u8()
+        set_vec_byte(mut block, 148u64 + j, digit)
+        csum /= 8u64
+    }
+    set_vec_byte(mut block, 154u64, 0u8)
+    set_vec_byte(mut block, 155u64, 32u8)
+
+    // Append two 512-byte zero EOF blocks.
+    let out = Vec.with_capacity<u8>(1536u64)
+    for i in 0u64..512u64 {
+        out.push(block[i])
+    }
+    for _k in 0u64..1024u64 {
+        out.push(0u8)
+    }
+    out
+}
+
+priv fn write_host_file_mode(path: str, text: str, mode: u32) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
+    let os_p = std.path.OsPath.from_str(path)
+    let fd = std.sys.Fs.open_mode_os(os_p, std.sys.OpenHow.ReadWriteCreateTrunc, 0o600u32)?
+    let w_res = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    let raw = fd.borrow().raw_fd()
+    let c_res = try std.os.fchmod(raw, mode & 0o777u32)
+    std.sys.Fs.close(move fd)?
+    w_res?
+    c_res?
+}
+
+test "layer2 ten hostile tarballs against safe restore" {
+    provide { std.sys.Host, std.os.Libc, PosixModes } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l2_hostile_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // 1. Absolute path (/etc/passwd)
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.file("/etc/passwd", 4u64), std.bytes.of_str("evil").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("01_abs.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_01")?
+            let res = try extract_tar_zst_safe(arc, dst, "t1", .None, 0u64)
+            assert res.is_err()
+        }
+
+        // 2. Parent traversal (../escape.txt and a/../../escape.txt)
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.file("a/../../escape.txt", 4u64), std.bytes.of_str("evil").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("02_dotdot.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_02")?
+            let res = try extract_tar_zst_safe(arc, dst, "t2", .None, 0u64)
+            assert res.is_err()
+        }
+
+        // 3. Symlink-pivot escapes: (a) in-archive symlink -> outside + child, (b) pre-existing symlink in target
+        {
+            let outside = tmp.join("outside_03")?
+            std.sys.Fs.make_dir_all(outside)?
+
+            // (a) In-archive escaping symlink followed by file through it
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.symlink("pivot", outside), [], mut buf)?
+            w.write_entry(tar.Header.file("pivot/pwned.txt", 3u64), std.bytes.of_str("pwn").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("03a_sympivot.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst_a = tmp.join("dst_03a")?
+            assert (try extract_tar_zst_safe(arc, dst_a, "t3a", .None, 0u64)).is_err()
+            assert !std.sys.Fs.exists(std.path.join(outside, "pwned.txt"))?
+
+            // (b) Pre-existing symlink already inside target_home targeted by clean-looking archive entry
+            let dst_b = tmp.join("dst_03b")?
+            std.sys.Fs.make_dir_all(dst_b)?
+            std.sys.Fs.symlink(outside, std.path.join(dst_b, "existing_link"))?
+            let w2 = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf2: Vec<u8> = []
+            w2.write_entry(tar.Header.file("existing_link/pwned2.txt", 3u64), std.bytes.of_str("pwn").view_of(), mut buf2)?
+            tar.Writer.finish(move w2, mut buf2)?
+            let arc2 = tmp.join("03b_preexisting_pivot.tar.zst")?
+            compress_tar_bytes_to_file(buf2.view_of(), arc2)?
+            let res_b = try extract_tar_zst_safe(arc2, dst_b, "t3b", .None, 0u64)
+            let is_sym_anc = match res_b {
+                .Err(BlootError.SymlinkAncestor { .. }) => true
+                _ => false
+            }
+            assert is_sym_anc
+            assert !std.sys.Fs.exists(std.path.join(outside, "pwned2.txt"))?
+        }
+
+        // 4. Hardlink entry rejected
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.file("a.txt", 2u64), std.bytes.of_str("ok").view_of(), mut buf)?
+            w.write_entry(tar.Header.hardlink("b.txt", "a.txt"), [], mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("04_hardlink.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_04")?
+            let res = try extract_tar_zst_safe(arc, dst, "t4", .None, 0u64)
+            assert res.is_err()
+        }
+
+        // 5. Setuid (04755) and setgid (02755) stripped to 0755
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf: Vec<u8> = []
+            let h1 = tar.Header { path: "suid_bin", kind: tar.Kind.Regular, size: 3u64, mode: 0o4755u32 }
+            let h2 = tar.Header { path: "sgid_bin", kind: tar.Kind.Regular, size: 3u64, mode: 0o2755u32 }
+            w.write_entry(h1, std.bytes.of_str("bin").view_of(), mut buf)?
+            w.write_entry(h2, std.bytes.of_str("bin").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("05_suid.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_05")?
+            let _ = extract_tar_zst_safe(arc, dst, "t5", .None, 0u64)?
+            let st1 = std.sys.Fs.lstat(std.path.join(dst, "suid_bin"))?
+            let st2 = std.sys.Fs.lstat(std.path.join(dst, "sgid_bin"))?
+            assert (st1.mode & 0o7777u16) == 0o755u16
+            assert (st2.mode & 0o7777u16) == 0o755u16
+        }
+
+        // 6. Zstd decompression bomb exceeding max_uncompressed_bytes cap
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf: Vec<u8> = []
+            let zeros = Vec.filled<u8>(262_144u64, 0u8)
+            w.write_entry(tar.Header.file("bomb.bin", zeros.len()), zeros.view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("06_bomb.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_06")?
+            let res = try extract_tar_zst_safe(arc, dst, "t6", .None, 32_768u64)
+            let is_bomb = match res {
+                .Err(BlootError.DecompressionBomb { .. }) => true
+                _ => false
+            }
+            assert is_bomb
+        }
+
+        // 7. FIFO ('6') and char device ('3') USTAR entries rejected
+        {
+            let fifo_tar = make_raw_ustar_special_block("evil_fifo", 54u8)
+            let arc_f = tmp.join("07a_fifo.tar.zst")?
+            compress_tar_bytes_to_file(fifo_tar.view_of(), arc_f)?
+            let res_f = try extract_tar_zst_safe(arc_f, tmp.join("dst_07a")?, "t7a", .None, 0u64)
+            assert res_f.is_err()
+
+            let chr_tar = make_raw_ustar_special_block("evil_chr", 51u8)
+            let arc_c = tmp.join("07b_chr.tar.zst")?
+            compress_tar_bytes_to_file(chr_tar.view_of(), arc_c)?
+            let res_c = try extract_tar_zst_safe(arc_c, tmp.join("dst_07b")?, "t7b", .None, 0u64)
+            assert res_c.is_err()
+        }
+
+        // 8. Loose .ssh (0755) and .ssh/id_ed25519 (0644) hardened to 0700 / 0600
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf: Vec<u8> = []
+            let hd = tar.Header { path: ".ssh", kind: tar.Kind.Directory, mode: 0o755u32 }
+            let hk = tar.Header { path: ".ssh/id_ed25519", kind: tar.Kind.Regular, size: 6u64, mode: 0o644u32 }
+            let hp = tar.Header { path: ".ssh/id_ed25519.pub", kind: tar.Kind.Regular, size: 6u64, mode: 0o644u32 }
+            w.write_entry(hd, [], mut buf)?
+            w.write_entry(hk, std.bytes.of_str("SECRET").view_of(), mut buf)?
+            w.write_entry(hp, std.bytes.of_str("PUBLIC").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("08_ssh.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_08")?
+            let rep = extract_tar_zst_safe(arc, dst, "t8", .None, 0u64)?
+            assert rep.ssh_modes_hardened >= 2u64
+            let st_dir = std.sys.Fs.lstat(std.path.join(dst, ".ssh"))?
+            let st_key = std.sys.Fs.lstat(std.path.join(dst, ".ssh/id_ed25519"))?
+            let st_pub = std.sys.Fs.lstat(std.path.join(dst, ".ssh/id_ed25519.pub"))?
+            assert (st_dir.mode & 0o777u16) == 0o700u16
+            assert (st_key.mode & 0o777u16) == 0o600u16
+            assert (st_pub.mode & 0o777u16) == 0o644u16
+        }
+
+        // 9. >100-byte PAX path with spaces, quotes, and UTF-8
+        {
+            let long_p = "Documents/a very long nested path with spaces and 'quotes' and café/exceeding/one/hundred/bytes/pax/extended/header/file name.txt"
+            assert long_p.len() > 100u64
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.file(long_p, 9u64), std.bytes.of_str("long-data").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc = tmp.join("09_long_pax.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc)?
+            let dst = tmp.join("dst_09")?
+            let _ = extract_tar_zst_safe(arc, dst, "t9", .None, 0u64)?
+            assert std.sys.Fs.read_text(std.path.join(dst, long_p))? == "long-data"
+        }
+
+        // 10. Truncated stream AND trailing garbage bytes after valid zstd archive
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let buf: Vec<u8> = []
+            w.write_entry(tar.Header.file("ok.txt", 16u64), std.bytes.of_str("0123456789abcdef").view_of(), mut buf)?
+            tar.Writer.finish(move w, mut buf)?
+            let arc_good = tmp.join("10_good.tar.zst")?
+            compress_tar_bytes_to_file(buf.view_of(), arc_good)?
+            let good_bytes = std.sys.Fs.read(arc_good)?
+
+            // (a) Truncated stream
+            let trunc = good_bytes.slice(0u64, good_bytes.len() / 2u64)
+            let arc_trunc = tmp.join("10a_trunc.tar.zst")?
+            std.sys.Fs.write(arc_trunc, trunc)?
+            assert (try extract_tar_zst_safe(arc_trunc, tmp.join("dst_10a")?, "t10a", .None, 0u64)).is_err()
+
+            // (b) Trailing garbage bytes after zstd frame
+            let garbled = good_bytes.clone()
+            garbled.push(0xDEu8)
+            garbled.push(0xADu8)
+            garbled.push(0xBEu8)
+            garbled.push(0xEFu8)
+            let arc_garb = tmp.join("10b_trailing.tar.zst")?
+            std.sys.Fs.write(arc_garb, garbled)?
+            assert (try extract_tar_zst_safe(arc_garb, tmp.join("dst_10b")?, "t10b", .None, 0u64)).is_err()
+        }
+    }
+}
+
+priv fn flip_bit_at(path: str, offset: u64, dst_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let idx = if offset < bytes.len() { offset } else { bytes.len() - 1u64 }
+    let s = bytes.items.slice_mut(idx, idx + 1u64)
+    s[0] = s[0] ^ 1u8
+    std.sys.Fs.write(dst_path, bytes)?
+}
+
+test "layer2 seven point bit flip matrix against verify with real gpg" {
+    provide { std.sys.Host, std.os.Libc, PosixModes, GpgCrypto } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l2_bitflip_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let src = tmp.join("src")?
+        let out_dir = tmp.join("usb")?
+        let work_dir = tmp.join("work")?
+        std.sys.Fs.make_dir_all(std.path.join(src, "Documents"))?
+        std.sys.write_text(std.path.join(src, "Documents/a.txt"), "alpha content for bitflip test")?
+        std.sys.write_text(std.path.join(src, "Documents/b.txt"), "beta content for bitflip test")?
+
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 14u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: true
+            emergency_script: true
+        }
+        let pass = "bitflip-gpg-secret"
+        let sum = run_backup(BackupOptions {
+            home_dir: src
+            out_dir: out_dir.clone()
+            config: cfg
+            secret: pass.clone()
+        })?
+
+        // Baseline verify succeeds.
+        let v_ok = run_verify(VerifyOptions {
+            backup_dir: out_dir.clone()
+            secret: pass.clone()
+            work_dir: work_dir.clone()
+            drop_cache: true
+        })?
+        assert v_ok.verified_files == 2u64
+
+        let orig_arc = std.path.join(out_dir, "backup.tar.zst.gpg")
+        let orig_man_text = std.sys.Fs.read_text(std.path.join(out_dir, "manifest.txt"))?
+        let orig_man = parse_manifest(orig_man_text)?
+        let arc_len = sum.archive_size
+        assert arc_len > 32u64
+
+        // 1. Flip 1 bit in encryption header (byte 0)
+        {
+            let d1 = tmp.join("bf1")?
+            std.sys.Fs.make_dir_all(d1)?
+            flip_bit_at(orig_arc, 0u64, std.path.join(d1, "backup.tar.zst.gpg"))?
+            std.sys.write_text(std.path.join(d1, "manifest.txt"), orig_man_text)?
+            let r1 = try run_verify(VerifyOptions { backup_dir: d1, secret: pass.clone(), work_dir: work_dir.clone(), drop_cache: false })
+            let ok1 = match r1 {
+                .Err(BlootError.ArchiveChecksumMismatch { .. }) => true
+                _ => false
+            }
+            assert ok1
+        }
+
+        // 2. Flip 1 bit in ciphertext midpoint (with updated manifest archive hash so decryption itself catches it)
+        {
+            let d2 = tmp.join("bf2")?
+            std.sys.Fs.make_dir_all(d2)?
+            let bad_arc = std.path.join(d2, "backup.tar.zst.gpg")
+            flip_bit_at(orig_arc, arc_len / 2u64, bad_arc)?
+            let (new_sha, new_sz) = sha256_file_hex(bad_arc)?
+            let m2 = orig_man.clone()
+            m2.archive_sha256 = new_sha
+            m2.archive_size = new_sz
+            std.sys.write_text(std.path.join(d2, "manifest.txt"), render_manifest(m2))?
+            let r2 = try run_verify(VerifyOptions { backup_dir: d2, secret: pass.clone(), work_dir: work_dir.clone(), drop_cache: false })
+            let ok2 = match r2 {
+                .Err(BlootError.CryptoFailed { .. }) => true
+                _ => false
+            }
+            assert ok2
+        }
+
+        // 3. Flip 1 bit in encryption auth tag / tail (last byte)
+        {
+            let d3 = tmp.join("bf3")?
+            std.sys.Fs.make_dir_all(d3)?
+            let bad_arc = std.path.join(d3, "backup.tar.zst.gpg")
+            flip_bit_at(orig_arc, arc_len - 1u64, bad_arc)?
+            let (new_sha, new_sz) = sha256_file_hex(bad_arc)?
+            let m3 = orig_man.clone()
+            m3.archive_sha256 = new_sha
+            m3.archive_size = new_sz
+            std.sys.write_text(std.path.join(d3, "manifest.txt"), render_manifest(m3))?
+            let r3 = try run_verify(VerifyOptions { backup_dir: d3, secret: pass.clone(), work_dir: work_dir.clone(), drop_cache: false })
+            let ok3 = match r3 {
+                .Err(BlootError.CryptoFailed { .. }) => true
+                _ => false
+            }
+            assert ok3
+        }
+
+        // 4. Flip 1 bit in inner tar header (recompressed and checked against manifest)
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let raw_tar: Vec<u8> = []
+            w.write_entry(tar.Header.file("Documents/a.txt", 5u64), std.bytes.of_str("hello").view_of(), mut raw_tar)?
+            tar.Writer.finish(move w, mut raw_tar)?
+            // Flip 1 bit inside first 512-byte tar header (corrupts header checksum)
+            set_vec_byte(mut raw_tar, 10u64, raw_tar[10] ^ 1u8)
+            let bad_tar_zst = tmp.join("bf4_inner.tar.zst")?
+            compress_tar_bytes_to_file(raw_tar.view_of(), bad_tar_zst)?
+            let r4 = try verify_tar_zst_against_manifest(bad_tar_zst, orig_man, 0u64)
+            let ok4 = match r4 {
+                .Err(BlootError.Tar { .. }) => true
+                _ => false
+            }
+            assert ok4
+        }
+
+        // 5. Flip 1 bit in manifest.txt
+        {
+            let d5 = tmp.join("bf5")?
+            std.sys.Fs.make_dir_all(d5)?
+            let _ = std.sys.Fs.copy_file(orig_arc, std.path.join(d5, "backup.tar.zst.gpg"))?
+            let man_path = std.path.join(d5, "manifest.txt")
+            std.sys.write_text(man_path, orig_man_text)?
+            flip_bit_at(man_path, 4u64, man_path)?
+            let r5 = try run_verify(VerifyOptions { backup_dir: d5, secret: pass.clone(), work_dir: work_dir.clone(), drop_cache: false })
+            assert r5.is_err()
+        }
+
+        // 6. Delete 1 archived file while keeping its manifest line -> MissingEntry
+        {
+            let dir_mode: u32 = 0o755u32
+            let a_mode: u32 = 0o644u32
+            for me in orig_man.entries {
+                if me.path == "Documents" {
+                    dir_mode = me.mode
+                } else if me.path == "Documents/a.txt" {
+                    a_mode = me.mode
+                }
+            }
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let raw_tar: Vec<u8> = []
+            w.write_entry(tar.Header { path: "Documents", kind: tar.Kind.Directory, mode: dir_mode }, [], mut raw_tar)?
+            let a_bytes = std.bytes.of_str("alpha content for bitflip test")
+            w.write_entry(tar.Header { path: "Documents/a.txt", kind: tar.Kind.Regular, size: a_bytes.len(), mode: a_mode }, a_bytes.view_of(), mut raw_tar)?
+            tar.Writer.finish(move w, mut raw_tar)?
+            let missing_zst = tmp.join("bf6_missing.tar.zst")?
+            compress_tar_bytes_to_file(raw_tar.view_of(), missing_zst)?
+            let r6 = try verify_tar_zst_against_manifest(missing_zst, orig_man, 0u64)
+            let ok6 = match r6 {
+                .Err(BlootError.MissingEntry { path }) => path == "Documents/b.txt"
+                _ => false
+            }
+            assert ok6
+        }
+
+        // 7. Inject 1 unlisted file into archive -> UnexpectedEntry
+        {
+            let w = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+            let raw_tar: Vec<u8> = []
+            w.write_entry(tar.Header.file("Documents/unlisted_injected.txt", 4u64), std.bytes.of_str("evil").view_of(), mut raw_tar)?
+            tar.Writer.finish(move w, mut raw_tar)?
+            let extra_zst = tmp.join("bf7_extra.tar.zst")?
+            compress_tar_bytes_to_file(raw_tar.view_of(), extra_zst)?
+            let r7 = try verify_tar_zst_against_manifest(extra_zst, orig_man, 0u64)
+            let ok7 = match r7 {
+                .Err(BlootError.UnexpectedEntry { path }) => path == "Documents/unlisted_injected.txt"
+                _ => false
+            }
+            assert ok7
+        }
+    }
+}
+
+test "layer2 real age identity encryption roundtrip and tamper rejection" {
+    provide { std.sys.Host, std.os.Libc, PosixModes, AgeIdentityCrypto } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l2_age_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let id_path = tmp.join("age_id.txt")?
+        let id2_path = tmp.join("age_id2.txt")?
+        let k1 = std.sys.command("age-keygen")
+        std.sys.arg(mut k1, "-o")
+        std.sys.arg(mut k1, id_path)
+        let _ = std.sys.Process.run(k1)?
+        let k2 = std.sys.command("age-keygen")
+        std.sys.arg(mut k2, "-o")
+        std.sys.arg(mut k2, id2_path)
+        let _ = std.sys.Process.run(k2)?
+
+        let id_secret = std.sys.Fs.read_text(id_path)?
+        let wrong_secret = std.sys.Fs.read_text(id2_path)?
+
+        let src = tmp.join("src")?
+        let out_dir = tmp.join("usb")?
+        let work_dir = tmp.join("work")?
+        let dst = tmp.join("dst")?
+        std.sys.Fs.make_dir_all(std.path.join(src, "Documents"))?
+        std.sys.write_text(std.path.join(src, "Documents/age_doc.txt"), "encrypted with real age identity")?
+
+        let cfg = BlootConfig {
+            cipher: CipherKind.Age
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 14u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: true
+            emergency_script: true
+        }
+        let sum = run_backup(BackupOptions {
+            home_dir: src
+            out_dir: out_dir.clone()
+            config: cfg
+            secret: id_secret.clone()
+        })?
+        assert sum.archive_path.ends_with(".age")
+
+        let v = run_verify(VerifyOptions {
+            backup_dir: out_dir.clone()
+            secret: id_secret.clone()
+            work_dir: work_dir.clone()
+            drop_cache: true
+        })?
+        assert v.verified_files == 1u64
+
+        // Wrong identity fails
+        assert (try run_verify(VerifyOptions {
+            backup_dir: out_dir.clone()
+            secret: wrong_secret
+            work_dir: work_dir.clone()
+            drop_cache: false
+        })).is_err()
+
+        // Restore works
+        let _ = run_restore(RestoreOptions {
+            backup_dir: out_dir
+            target_home: dst.clone()
+            secret: id_secret
+            timestamp: "age_ts"
+            work_dir: work_dir
+            dry_run: false
+        })?
+        assert std.sys.Fs.read_text(std.path.join(dst, "Documents/age_doc.txt"))? == "encrypted with real age identity"
+    }
+}
+
+test "layer2 messy home fixture fifo readonly dirs and emergency restore script" {
+    provide { std.sys.Host, std.os.Libc, PosixModes, GpgCrypto } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l2_messy_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let home = tmp.join("home")?
+        let out_dir = tmp.join("usb")?
+        let work_dir = tmp.join("work")?
+        let dst = tmp.join("dst")?
+        let emg_dst = tmp.join("emg_dst")?
+
+        let docs = std.path.join(home, "Documents")
+        let ro_dir = std.path.join(docs, "readonly_dir")
+        let cache_dir = std.path.join(docs, ".cache")
+        let nm_dir = std.path.join(docs, "node_modules")
+        let ssh_dir = std.path.join(home, ".ssh")
+        std.sys.Fs.make_dir_all(ro_dir)?
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.make_dir_all(nm_dir)?
+        std.sys.Fs.make_dir_all(ssh_dir)?
+
+        write_host_file_mode(std.path.join(ro_dir, "ro.txt"), "read-only-content", 0o444u32)?
+        write_host_file_mode(std.path.join(docs, "normal.txt"), "normal-content", 0o644u32)?
+        write_host_file_mode(std.path.join(docs, "vm.qcow2"), "excluded-disk", 0o644u32)?
+        write_host_file_mode(std.path.join(cache_dir, "c.bin"), "excluded-cache", 0o644u32)?
+        write_host_file_mode(std.path.join(nm_dir, "dep.js"), "excluded-nm", 0o644u32)?
+        write_host_file_mode(std.path.join(ssh_dir, "id_ed25519"), "SSH-PRIV", 0o644u32)?
+
+        // Valid relative symlink, broken relative symlink, and unsafe absolute symlink.
+        std.sys.Fs.symlink("normal.txt", std.path.join(docs, "rel_ok"))?
+        std.sys.Fs.symlink("missing_target.txt", std.path.join(docs, "rel_broken"))?
+        std.sys.Fs.symlink("/etc/hosts", std.path.join(docs, "abs_skip"))?
+
+        // Create a live named pipe (mkfifo) — scanner/backup must skip it without hanging!
+        let fifo_path = std.path.join(docs, "live.pipe")
+        let mcmd = std.sys.command("mkfifo")
+        std.sys.arg(mut mcmd, fifo_path)
+        let _ = std.sys.Process.run(mcmd)?
+
+        // Lock readonly_dir to 0555 AFTER creating child file (restore to 0755 before TempDir cleanup!).
+        FileModes.chmod_path_nofollow(ro_dir, 0o555u32)?
+        defer { let _ = try FileModes.chmod_path_nofollow(ro_dir, 0o755u32) }
+
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents", ".ssh"]
+            exclude: default_config().exclude
+            zstd_window_log: 14u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: true
+            emergency_script: true
+        }
+        let pass = "messy-home-pass"
+        let sum = run_backup(BackupOptions {
+            home_dir: home
+            out_dir: out_dir.clone()
+            config: cfg
+            secret: pass.clone()
+        })?
+        assert sum.file_count == 3u64
+        assert sum.symlink_count == 2u64
+        assert sum.skipped_count >= 5u64
+
+        // Pre-populate target to verify conflict preservation.
+        std.sys.Fs.make_dir_all(std.path.join(dst, "Documents"))?
+        std.sys.write_text(std.path.join(dst, "Documents/normal.txt"), "preexisting-fresh")?
+
+        let rep = run_restore(RestoreOptions {
+            backup_dir: out_dir.clone()
+            target_home: dst.clone()
+            secret: pass.clone()
+            timestamp: "2026-12-31T03-00-00Z"
+            work_dir: work_dir
+            dry_run: false
+        })?
+        defer { let _ = try FileModes.chmod_path_nofollow(std.path.join(dst, "Documents/readonly_dir"), 0o755u32) }
+
+        assert rep.files_restored == 3u64
+        assert rep.symlinks_restored == 2u64
+        assert rep.conflicts_moved == 1u64
+        assert std.sys.Fs.read_text(std.path.join(dst, "Documents/normal.txt"))? == "normal-content"
+        assert std.sys.Fs.read_text(std.path.join(dst, "bloodboot-replaced/2026-12-31T03-00-00Z/Documents/normal.txt"))? == "preexisting-fresh"
+        assert std.sys.Fs.read_text(std.path.join(dst, "Documents/readonly_dir/ro.txt"))? == "read-only-content"
+        assert (std.sys.Fs.lstat(std.path.join(dst, "Documents/readonly_dir"))?.mode & 0o777u16) == 0o555u16
+        assert (std.sys.Fs.lstat(std.path.join(dst, "Documents/readonly_dir/ro.txt"))?.mode & 0o777u16) == 0o444u16
+        assert (std.sys.Fs.lstat(std.path.join(dst, ".ssh"))?.mode & 0o777u16) == 0o700u16
+        assert (std.sys.Fs.lstat(std.path.join(dst, ".ssh/id_ed25519"))?.mode & 0o777u16) == 0o600u16
+        assert std.sys.Fs.read_link(std.path.join(dst, "Documents/rel_ok"))? == "normal.txt"
+        assert std.sys.Fs.read_link(std.path.join(dst, "Documents/rel_broken"))? == "missing_target.txt"
+
+        // Verify generated EMERGENCY-RESTORE.sh actually unpacks using standard gpg + zstd + GNU tar!
+        let emg_script = std.path.join(out_dir, "EMERGENCY-RESTORE.sh")
+        let emg_text = std.sys.Fs.read_text(emg_script)?
+        assert emg_text.contains("tar --no-same-owner -xpf -")
+        // Run non-interactive equivalent of the generated pipeline using isolated gpg homedir.
+        let gpg_home = tmp.join("emg_gpg")?
+        std.sys.Fs.make_dir_all(gpg_home)?
+        FileModes.chmod_path_nofollow(gpg_home, 0o700u32)?
+        std.sys.Fs.make_dir_all(emg_dst)?
+        let sh_cmd = std.sys.command("sh")
+        std.sys.arg(mut sh_cmd, "-eu")
+        std.sys.arg(mut sh_cmd, "-c")
+        std.sys.arg(mut sh_cmd, "gpg --homedir \"$1\" --batch --yes --pinentry-mode loopback --passphrase-fd 0 --decrypt \"$2\" | zstd -d | tar --no-same-owner -xpf - -C \"$3\"")
+        std.sys.arg(mut sh_cmd, "sh")
+        std.sys.arg(mut sh_cmd, gpg_home)
+        std.sys.arg(mut sh_cmd, std.path.join(out_dir, "backup.tar.zst.gpg"))
+        std.sys.arg(mut sh_cmd, emg_dst)
+        let child = std.sys.spawn_io(sh_cmd, std.sys.SpawnOptions.piped())?
+        let pline = std.bytes.Bytes.new()
+        pline.push_str(pass)
+        pline.push_byte(10u8)
+        child.write_all(pline.view_of()) catch {
+            e => {
+                child.abort()
+                fail e
+            }
+        }
+        child.close_stdin()
+        let sh_out = child.close()?
+        let sh_ok = match sh_out.status {
+            std.sys.Exit.Code { code } => code == 0u8
+            _ => false
+        }
+        defer { let _ = try FileModes.chmod_path_nofollow(std.path.join(emg_dst, "Documents/readonly_dir"), 0o755u32) }
+        assert sh_ok
+        assert std.sys.Fs.read_text(std.path.join(emg_dst, "Documents/normal.txt"))? == "normal-content"
+    }
+}
+
+// Deterministic TOCTOU test: wrapping Fs layer mutates target file size right after stat_fd
+// while backup streams it, proving FileChangedDuringBackup triggers cleanly without corrupting prior backup.
+priv layer ToctouShrinkFs(target_suffix: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } {
+        let st = std.sys.Fs.stat_fd(fd)?
+        // Report a slightly larger size than actual bytes on the watched file to simulate truncation mid-read.
+        if st.kind == std.sys.FileKind.File && st.len == 27u64 && target_suffix == "mutating.txt" {
+            let fake = st
+            fake.len = 40u64
+            return fake
+        }
+        st
+    }
+    ..
+}
+
+test "layer2 deterministic toctou mid backup mutation fails cleanly without losing prior backup" {
+    provide { std.sys.MemFs, NoopModes, SimCrypto } {
+        std.sys.Fs.make_dir_all("/home/Documents")?
+        std.sys.write_text("/home/Documents/stable.txt", "prior-good-backup")?
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+        let _ = run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg.clone()
+            secret: "toctou-pass"
+        })?
+
+        // Add a 27-byte file that will trigger the TOCTOU size mismatch under ToctouShrinkFs.
+        std.sys.write_text("/home/Documents/mutating.txt", "012345678901234567890123456")?
+        let res = provide { ToctouShrinkFs("mutating.txt") } {
+            try run_backup(BackupOptions {
+                home_dir: "/home"
+                out_dir: "/usb/bloot"
+                config: cfg
+                secret: "toctou-pass"
+            })
+        }
+        let is_toctou = match res {
+            .Err(BlootError.FileChangedDuringBackup { path, .. }) => path == "Documents/mutating.txt"
+            _ => false
+        }
+        assert is_toctou
+
+        // Prior valid backup must remain completely intact and verifiable!
+        let v = run_verify(VerifyOptions {
+            backup_dir: "/usb/bloot"
+            secret: "toctou-pass"
+            work_dir: "/work"
+            drop_cache: false
+        })?
+        assert v.verified_files == 1u64
+    }
+}

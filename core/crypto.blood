@@ -1,0 +1,253 @@
+namespace bloot_core
+
+pub service CryptoCodec {
+    fn encrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError }
+    fn decrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError }
+    fn extension() -> str
+    fn cipher_name() -> str
+}
+
+priv fn run_tool_with_stdin(tool: str, args: Vec<str>, stdin_data: [u8]) needs { std.sys.Process } fails { BlootError } {
+    if !has_tool(tool) {
+        fail BlootError.ToolMissing { tool: tool.clone() }
+    }
+    let cmd = std.sys.command(tool)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    child.write_all(stdin_data) catch {
+        e => {
+            child.abort()
+            fail BlootError.Io { err: e }
+        }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => fail BlootError.Io { err: e }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => ()
+        std.sys.Exit.Code { code } => fail BlootError.CryptoFailed { tool: tool.clone(), code: code, stderr: out.stderr }
+        _ => fail BlootError.CryptoFailed { tool: tool.clone(), code: 255u8, stderr: out.stderr }
+    }
+}
+
+priv fn run_gpg_op(encrypt: bool, in_path: str, out_path: str, passphrase: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
+    if passphrase.is_empty() {
+        fail BlootError.EmptyPassphrase
+    }
+    let tmp = std.r#test.TempDir.with_prefix("bloot_gpg_") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let gpg_home = tmp.path()
+    FileModes.chmod_path_nofollow(gpg_home, 0o700u32)?
+
+    let pass_line = std.bytes.Bytes.new()
+    pass_line.push_str(passphrase)
+    pass_line.push_byte(10u8)
+
+    let args: Vec<str> = if encrypt {
+        [
+            "--homedir", gpg_home,
+            "--batch", "--yes",
+            "--pinentry-mode", "loopback",
+            "--passphrase-fd", "0",
+            "--symmetric",
+            "--cipher-algo", "AES256",
+            "--output", out_path.clone(),
+            in_path.clone(),
+        ]
+    } else {
+        [
+            "--homedir", gpg_home,
+            "--batch", "--yes",
+            "--pinentry-mode", "loopback",
+            "--passphrase-fd", "0",
+            "--decrypt",
+            "--output", out_path.clone(),
+            in_path.clone(),
+        ]
+    }
+    run_tool_with_stdin("gpg", args, pass_line.view_of())?
+}
+
+pub layer GpgCrypto: CryptoCodec needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } {
+    fn encrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        run_gpg_op(true, in_path, out_path, secret)?
+    }
+
+    fn decrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        run_gpg_op(false, in_path, out_path, secret)?
+    }
+
+    fn extension() -> str {
+        "gpg"
+    }
+
+    fn cipher_name() -> str {
+        "gpg"
+    }
+}
+
+priv fn run_age_identity_op(encrypt: bool, in_path: str, out_path: str, identity: str) needs { std.sys.Process } fails { BlootError } {
+    if identity.is_empty() {
+        fail BlootError.EmptyPassphrase
+    }
+    let id_bytes = std.bytes.Bytes.new()
+    id_bytes.push_str(identity)
+    if !identity.ends_with("\n") {
+        id_bytes.push_byte(10u8)
+    }
+    let flag = if encrypt { "--encrypt" } else { "--decrypt" }
+    let args: Vec<str> = [flag, "-i", "-", "-o", out_path.clone(), in_path.clone()]
+    run_tool_with_stdin("age", args, id_bytes.view_of())?
+}
+
+pub layer AgeIdentityCrypto: CryptoCodec needs { std.sys.Process } {
+    fn encrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        run_age_identity_op(true, in_path, out_path, secret)?
+    }
+
+    fn decrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        run_age_identity_op(false, in_path, out_path, secret)?
+    }
+
+    fn extension() -> str {
+        "age"
+    }
+
+    fn cipher_name() -> str {
+        "age"
+    }
+}
+
+// Test-only deterministic authenticated envelope operating purely over std.sys.Fs
+// so MemFs and std.sim.SimFs crash/fault tests run without subprocesses.
+// Never used in production builds.
+priv fn sim_xor_transform(secret: [u8], data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len)
+    let block_idx: u64 = 0u64
+    let pos: u64 = 0u64
+    let key_input = std.bytes.Bytes.with_capacity(secret.len + 8u64)
+    while pos < data.len {
+        key_input.clear()
+        key_input.push_bytes(secret)
+        key_input.push_u64_le(block_idx)
+        let ks = std.crypto.sha256(key_input.view_of())
+        let take = if data.len - pos < 32u64 { data.len - pos } else { 32u64 }
+        for j in 0..take {
+            out.push(data[pos + j] ^ ks[j])
+        }
+        pos += take
+        block_idx += 1u64
+    }
+    out
+}
+
+priv fn write_fd_synced(out_path: str, data: [u8]) needs { std.sys.Fs } fails { BlootError } {
+    let fd = std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let op_err: Option<BlootError> = .None
+    std.sys.Fs.write_all(fd, data) catch {
+        e => op_err = .Some(BlootError.Io { err: e })
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move fd, move op_err)?
+}
+
+pub layer SimCrypto: CryptoCodec needs { std.sys.Fs } {
+    fn encrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        if secret.is_empty() {
+            fail BlootError.EmptyPassphrase
+        }
+        let plain = std.sys.Fs.read(in_path) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        let key: [u8] = secret
+        let hdr_tag = std.crypto.hmac_sha256(key, std.bytes.of_str("bloot-sim-hdr").view_of())
+        let ct = sim_xor_transform(key, plain.view_of())
+        let env = std.bytes.Bytes.with_capacity(8u64 + 32u64 + ct.len() + 32u64)
+        env.push_str("BLOOTSIM")
+        env.push_bytes(hdr_tag)
+        env.push_bytes(ct.view_of())
+        let mac = std.crypto.hmac_sha256(key, env.view_of())
+        env.push_bytes(mac)
+        write_fd_synced(out_path, env.view_of())?
+    }
+
+    fn decrypt_file(in_path: str, out_path: str, secret: str) fails { BlootError } {
+        if secret.is_empty() {
+            fail BlootError.EmptyPassphrase
+        }
+        let raw = std.sys.Fs.read(in_path) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        if raw.len() < 72u64 {
+            fail BlootError.CryptoFailed { tool: "sim", code: 1u8, stderr: "truncated ciphertext" }
+        }
+        let bs = raw.view_of()
+        let magic = std.bytes.of_str("BLOOTSIM")
+        if !std.bytes.eq(bs[0..8], magic.view_of()) {
+            fail BlootError.CryptoFailed { tool: "sim", code: 1u8, stderr: "bad header magic" }
+        }
+        let key: [u8] = secret
+        let body_len = raw.len() - 32u64
+        let tag_slice = bs[body_len..raw.len()]
+        if !std.crypto.hmac_sha256_verify(key, bs[0..body_len], tag_slice) {
+            fail BlootError.CryptoFailed { tool: "sim", code: 1u8, stderr: "authentication failed" }
+        }
+        let expected_hdr = std.crypto.hmac_sha256(key, std.bytes.of_str("bloot-sim-hdr").view_of())
+        if !std.bytes.eq(bs[8..40], expected_hdr) {
+            fail BlootError.CryptoFailed { tool: "sim", code: 1u8, stderr: "wrong passphrase" }
+        }
+        let plain = sim_xor_transform(key, bs[40..body_len])
+        write_fd_synced(out_path, plain.view_of())?
+    }
+
+    fn extension() -> str {
+        "sim"
+    }
+
+    fn cipher_name() -> str {
+        "sim"
+    }
+}
+
+pub fn render_emergency_restore_script(archive_name: str, cipher_name: str) -> str {
+    let decrypt_cmd = if cipher_name == "age" {
+        "age --decrypt -i \"$${BLOOT_IDENTITY_FILE:?set BLOOT_IDENTITY_FILE}\" \"$$ARCHIVE\""
+    } else {
+        "gpg --decrypt \"$$ARCHIVE\""
+    }
+    let script = "#!/bin/sh\n"
+    script.push("# Generated by bloot. Standard shell fallback requiring no Blood binary.\n")
+    script.push("set -eu\n")
+    script.push("SCRIPT_DIR=$$(CDPATH= cd -- \"$$(dirname -- \"$$0\")\" && pwd)\n")
+    script.push("ARCHIVE=\"$$SCRIPT_DIR/$archive_name\"\n")
+    script.push("TARGET=\"$${1:-$$HOME}\"\n")
+    script.push("if [ ! -f \"$$ARCHIVE\" ]; then\n")
+    script.push("  echo \"Missing archive: $$ARCHIVE\" >&2\n")
+    script.push("  exit 1\n")
+    script.push("fi\n")
+    script.push("mkdir -p \"$$TARGET\"\n")
+    script.push("$decrypt_cmd | zstd -d | tar --no-same-owner -xpf - -C \"$$TARGET\"\n")
+    script.push("if [ -d \"$$TARGET/.ssh\" ]; then\n")
+    script.push("  chmod 700 \"$$TARGET/.ssh\"\n")
+    script.push("  for k in \"$$TARGET/.ssh\"/id_*; do\n")
+    script.push("    [ -f \"$$k\" ] || continue\n")
+    script.push("    case \"$$k\" in *.pub) continue ;; esac\n")
+    script.push("    chmod 600 \"$$k\"\n")
+    script.push("  done\n")
+    script.push("fi\n")
+    script.push("echo \"Restored $$ARCHIVE into $$TARGET\"\n")
+    script
+}

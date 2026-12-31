@@ -26,7 +26,7 @@ priv struct DirModeRecord {
     mode: u32
 }
 
-priv fn validate_rel_path(p: str) fails { Stage0Error } {
+priv fn stage0_validate_rel_path(p: str) fails { Stage0Error } {
     if p.is_empty() || p.starts_with("/") || p.contains("\\") {
         fail Stage0Error.UnsafePath { path: p.clone() }
     }
@@ -38,7 +38,7 @@ priv fn validate_rel_path(p: str) fails { Stage0Error } {
     }
 }
 
-priv fn validate_symlink_target(link_path: str, target: str) fails { Stage0Error } {
+priv fn stage0_validate_symlink_target(link_path: str, target: str) fails { Stage0Error } {
     if target.is_empty() || target.starts_with("/") || target.contains("\\") {
         fail Stage0Error.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
     }
@@ -299,7 +299,7 @@ priv fn drain_reader(
             tar.Step.NeedMore => return false
             tar.Step.End => return true
             tar.Step.Entry { header } => {
-                validate_rel_path(header.path)?
+                stage0_validate_rel_path(header.path)?
                 let abs_path = std.path.join(dst_dir, header.path)
                 let clean_mode = header.mode & 0o777u32
                 match header.kind {
@@ -334,7 +334,7 @@ priv fn drain_reader(
                         })
                     }
                     tar.Kind.Symlink => {
-                        validate_symlink_target(header.path, header.link)?
+                        stage0_validate_symlink_target(header.path, header.link)?
                         ensure_parent_dir(abs_path)?
                         std.sys.Fs.symlink(header.link, abs_path) catch {
                             e => fail Stage0Error.Io { err: e }

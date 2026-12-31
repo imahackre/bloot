@@ -1,13 +1,428 @@
 namespace bloot
 
+@derive(Eq, Show)
+pub struct CliUsageError {
+    pub msg: str
+}
+
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help
+    ConfigInit { out_path: str }
+    Scan { home_dir: str, config_path: str }
+    Backup { out_dir: str, home_dir: str, config_path: str, cipher_override: Option<bloot_core.CipherKind>, secret_env: str }
+    Verify { backup_dir: str, cipher: bloot_core.CipherKind, secret_env: str, drop_cache: bool }
+    Restore { backup_dir: str, target_home: str, cipher: bloot_core.CipherKind, secret_env: str, apply: bool }
+}
+
 pub fn usage() -> str {
-    "bloot 0.1.0-dev (Stage 0) - single-USB Linux backup, bootable ISO, and restore tool\n\nCommands (planned):\n  bloot init <device>          Partition USB (BLOOT_EFI + BLOOT_DATA) and install GRUB\n  bloot scan                   Preview files and total size to back up\n  bloot backup <usb>           Create encrypted backup and manifest on USB\n  bloot verify <usb>           Decrypt and verify every archived entry against manifest\n  bloot add-iso <iso> <usb>    Copy ISO, verify checksum, and update GRUB menu\n  bloot restore <usb>          Preview and restore files safely into $$HOME\n"
+    "bloot 0.1.0-dev (Stage 1) - single-USB Linux backup, bootable ISO, and restore tool\n\nActive commands (Stage 1):\n  bloot config init [FILE]                     Write starter bloot.toml (default: bloot.toml)\n  bloot scan [--home DIR] [--config FILE]      Preview selected files, exclusions, and total size\n  bloot backup <out-dir> [OPTIONS]             Stream, compress, encrypt, and write manifest atomically\n  bloot verify <backup-dir> [OPTIONS]          Drop page cache, decrypt, and verify against manifest\n  bloot restore <backup-dir> [OPTIONS]         Preview (default) or --apply safe restore into $$HOME\n\nCommon options:\n  --home DIR               Override source home directory (default: $$HOME)\n  --target DIR             Override restore target directory (default: $$HOME)\n  --config FILE            Path to bloot.toml configuration\n  --cipher gpg|age         Cipher backend (gpg passphrase default; age reads identity from stdin/env)\n  --passphrase-env VAR     Env var holding passphrase/identity (default: BLOOT_PASSPHRASE)\n  --no-drop-cache          Skip POSIX_FADV_DONTNEED cache drop during verify\n  --dry-run                Preview restore without writing (default for restore)\n  --apply                  Execute restore after verification\n\nPlanned commands (Stage 2):\n  bloot init <device>                          Partition USB (BLOOT_EFI + BLOOT_DATA) and install GRUB\n  bloot add-iso <iso> <usb>                    Copy ISO, verify checksum, and update GRUB menu\n"
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(usage())?
+priv fn parse_cipher_arg(val: str) -> bloot_core.CipherKind fails { CliUsageError } {
+    match val {
+        "gpg" => bloot_core.CipherKind.Gpg
+        "age" => bloot_core.CipherKind.Age
+        _ => fail CliUsageError { msg: "unsupported --cipher '$val' (expected 'gpg' or 'age')" }
+    }
 }
 
-test "usage mentions bloot" {
-    assert usage().contains("bloot 0.1.0-dev")
+priv fn next_flag_val(args: Vec<str>, idx: u64, flag: str) -> str fails { CliUsageError } {
+    if idx + 1u64 >= args.len() {
+        fail CliUsageError { msg: "missing value for $flag" }
+    }
+    args[idx + 1u64].clone()
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliUsageError } {
+    if args.is_empty() {
+        return CliCommand.Help
+    }
+    let sub = args[0]
+    if sub == "--help" || sub == "-h" || sub == "help" {
+        return CliCommand.Help
+    }
+    if sub == "config" {
+        if args.len() < 2u64 || args[1] != "init" {
+            fail CliUsageError { msg: "usage: bloot config init [FILE]" }
+        }
+        let out_path = if args.len() >= 3u64 { args[2].clone() } else { "bloot.toml" }
+        if args.len() > 3u64 {
+            fail CliUsageError { msg: "unexpected extra arguments to 'bloot config init'" }
+        }
+        return CliCommand.ConfigInit { out_path: out_path }
+    }
+    if sub == "scan" {
+        let home_dir = ""
+        let config_path = ""
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--home" {
+                home_dir = next_flag_val(args, i, "--home")?
+                i += 2u64
+            } else if a == "--config" {
+                config_path = next_flag_val(args, i, "--config")?
+                i += 2u64
+            } else if a == "--help" || a == "-h" {
+                return CliCommand.Help
+            } else {
+                fail CliUsageError { msg: "unknown argument for scan: '$a'" }
+            }
+        }
+        return CliCommand.Scan { home_dir: home_dir, config_path: config_path }
+    }
+    if sub == "backup" {
+        let out_dir = ""
+        let home_dir = ""
+        let config_path = ""
+        let cipher_override: Option<bloot_core.CipherKind> = .None
+        let secret_env = "BLOOT_PASSPHRASE"
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--home" {
+                home_dir = next_flag_val(args, i, "--home")?
+                i += 2u64
+            } else if a == "--config" {
+                config_path = next_flag_val(args, i, "--config")?
+                i += 2u64
+            } else if a == "--cipher" {
+                let cv = next_flag_val(args, i, "--cipher")?
+                cipher_override = .Some(parse_cipher_arg(cv)?)
+                i += 2u64
+            } else if a == "--passphrase-env" {
+                secret_env = next_flag_val(args, i, "--passphrase-env")?
+                i += 2u64
+            } else if a == "--help" || a == "-h" {
+                return CliCommand.Help
+            } else if a.starts_with("-") {
+                fail CliUsageError { msg: "unknown option for backup: '$a'" }
+            } else if out_dir.is_empty() {
+                out_dir = a.clone()
+                i += 1u64
+            } else {
+                fail CliUsageError { msg: "unexpected positional argument for backup: '$a'" }
+            }
+        }
+        if out_dir.is_empty() {
+            fail CliUsageError { msg: "usage: bloot backup <out-dir> [--home DIR] [--config FILE]" }
+        }
+        return CliCommand.Backup {
+            out_dir: out_dir
+            home_dir: home_dir
+            config_path: config_path
+            cipher_override: cipher_override
+            secret_env: secret_env
+        }
+    }
+    if sub == "verify" {
+        let backup_dir = ""
+        let cipher = bloot_core.CipherKind.Gpg
+        let secret_env = "BLOOT_PASSPHRASE"
+        let drop_cache = true
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--cipher" {
+                let cv = next_flag_val(args, i, "--cipher")?
+                cipher = parse_cipher_arg(cv)?
+                i += 2u64
+            } else if a == "--passphrase-env" {
+                secret_env = next_flag_val(args, i, "--passphrase-env")?
+                i += 2u64
+            } else if a == "--no-drop-cache" {
+                drop_cache = false
+                i += 1u64
+            } else if a == "--help" || a == "-h" {
+                return CliCommand.Help
+            } else if a.starts_with("-") {
+                fail CliUsageError { msg: "unknown option for verify: '$a'" }
+            } else if backup_dir.is_empty() {
+                backup_dir = a.clone()
+                i += 1u64
+            } else {
+                fail CliUsageError { msg: "unexpected positional argument for verify: '$a'" }
+            }
+        }
+        if backup_dir.is_empty() {
+            fail CliUsageError { msg: "usage: bloot verify <backup-dir> [--cipher gpg|age]" }
+        }
+        return CliCommand.Verify {
+            backup_dir: backup_dir
+            cipher: cipher
+            secret_env: secret_env
+            drop_cache: drop_cache
+        }
+    }
+    if sub == "restore" {
+        let backup_dir = ""
+        let target_home = ""
+        let cipher = bloot_core.CipherKind.Gpg
+        let secret_env = "BLOOT_PASSPHRASE"
+        let apply = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--target" {
+                target_home = next_flag_val(args, i, "--target")?
+                i += 2u64
+            } else if a == "--cipher" {
+                let cv = next_flag_val(args, i, "--cipher")?
+                cipher = parse_cipher_arg(cv)?
+                i += 2u64
+            } else if a == "--passphrase-env" {
+                secret_env = next_flag_val(args, i, "--passphrase-env")?
+                i += 2u64
+            } else if a == "--dry-run" {
+                apply = false
+                i += 1u64
+            } else if a == "--apply" {
+                apply = true
+                i += 1u64
+            } else if a == "--help" || a == "-h" {
+                return CliCommand.Help
+            } else if a.starts_with("-") {
+                fail CliUsageError { msg: "unknown option for restore: '$a'" }
+            } else if backup_dir.is_empty() {
+                backup_dir = a.clone()
+                i += 1u64
+            } else {
+                fail CliUsageError { msg: "unexpected positional argument for restore: '$a'" }
+            }
+        }
+        if backup_dir.is_empty() {
+            fail CliUsageError { msg: "usage: bloot restore <backup-dir> [--target DIR] [--dry-run|--apply]" }
+        }
+        return CliCommand.Restore {
+            backup_dir: backup_dir
+            target_home: target_home
+            cipher: cipher
+            secret_env: secret_env
+            apply: apply
+        }
+    }
+    fail CliUsageError { msg: "unknown command '$sub' (run 'bloot --help')" }
+}
+
+priv fn resolve_home(override_home: str) -> str needs { std.sys.Env } fails { bloot_core.BlootError } {
+    if !override_home.is_empty() {
+        return override_home.clone()
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if !h.is_empty() {
+            return h
+        }
+    }
+    fail bloot_core.BlootError.ConfigInvalid { detail: "HOME environment variable is not set; pass --home or --target" }
+}
+
+priv fn load_or_default_config(config_path: str) -> bloot_core.BlootConfig needs { std.sys.Fs } fails { bloot_core.BlootError } {
+    if config_path.is_empty() {
+        return bloot_core.default_config()
+    }
+    bloot_core.load_config(config_path)?
+}
+
+priv fn read_secret_from_env_or_stdin(env_name: str, cipher: bloot_core.CipherKind) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { bloot_core.BlootError } {
+    if std.sys.Env.var(env_name) is .Some(v) {
+        if !v.is_empty() {
+            return v
+        }
+    }
+    if cipher == bloot_core.CipherKind.Age {
+        if std.sys.Env.var("BLOOT_AGE_IDENTITY_FILE") is .Some(id_path) {
+            if !id_path.is_empty() {
+                let text = std.sys.Fs.read_text(id_path) catch {
+                    std.sys.IoError { kind, path: ep } => fail bloot_core.BlootError.Io { err: std.sys.IoError { kind: kind, path: ep } }
+                    std.Malformed { at } => fail bloot_core.BlootError.Utf8 { err: std.Malformed { at: at } }
+                }
+                return text.trim()
+            }
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) catch {
+            e => fail bloot_core.BlootError.Io { err: e }
+        }
+        if n == 0u64 {
+            break
+        }
+    }
+    let s = buf.to_str() catch {
+        e => fail bloot_core.BlootError.Utf8 { err: e }
+    }
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        fail bloot_core.BlootError.EmptyPassphrase
+    }
+    trimmed
+}
+
+priv fn utc_restore_timestamp() -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: std.time.wall_ns() }
+    let rfc = std.time.format_rfc3339(ts)
+    rfc.replace(":", "-")
+}
+
+pub fn format_scan_summary(report: bloot_core.ScanReport) -> str {
+    let out = "Scan root: ${report.root_dir}\n"
+    out.push("Files: ${report.file_count}  Directories: ${report.dir_count}  Symlinks: ${report.symlink_count}\n")
+    out.push("Total bytes: ${report.total_bytes}  Skipped: ${report.skipped.len()}\n")
+    out
+}
+
+pub fn format_backup_summary(s: bloot_core.BackupSummary) -> str {
+    let out = "Backup complete\n"
+    out.push("Archive: ${s.archive_path} (${s.archive_size} bytes)\n")
+    out.push("Archive SHA-256: ${s.archive_sha256}\n")
+    out.push("Manifest: ${s.manifest_path}\n")
+    out.push("Files: ${s.file_count}  Directories: ${s.dir_count}  Symlinks: ${s.symlink_count}  Total bytes: ${s.total_bytes}\n")
+    out
+}
+
+pub fn format_verify_summary(r: bloot_core.VerifyReport) -> str {
+    let out = "Verify OK\n"
+    out.push("Archive: ${r.archive_path}\n")
+    out.push("Archive SHA-256: ${r.archive_sha256}\n")
+    out.push("Verified files: ${r.verified_files}  Directories: ${r.verified_dirs}  Symlinks: ${r.verified_symlinks}  Bytes: ${r.total_bytes}\n")
+    out
+}
+
+pub fn format_restore_summary(r: bloot_core.RestoreReport) -> str {
+    let mode_lbl = if r.dry_run { "Restore dry-run preview (pass --apply to extract)" } else { "Restore complete" }
+    let out = "$mode_lbl\n"
+    out.push("Files: ${r.files_restored}  Directories: ${r.dirs_restored}  Symlinks: ${r.symlinks_restored}\n")
+    out.push("Conflicts moved/planned: ${r.conflicts_moved} (replaced root: ${r.replaced_root})\n")
+    out.push("SSH/mode hardenings: ${r.ssh_modes_hardened}\n")
+    out
+}
+
+pub fn execute_with_codec(cmd: CliCommand, work_dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, bloot_core.CryptoCodec, bloot_core.FileModes } fails { bloot_core.BlootError } {
+    match cmd {
+        CliCommand.Help => usage()
+        CliCommand.ConfigInit { out_path } => {
+            let text = bloot_core.render_config(bloot_core.default_config())
+            std.sys.Fs.write_durable(out_path, std.bytes.of_str(text).view_of(), std.os.SyncMode.Stable) catch {
+                e => fail bloot_core.BlootError.Io { err: e }
+            }
+            "Wrote starter config to $out_path\n"
+        }
+        CliCommand.Scan { home_dir, config_path } => {
+            let root = resolve_home(home_dir)?
+            let cfg = load_or_default_config(config_path)?
+            let report = bloot_core.scan_home(root, cfg)?
+            format_scan_summary(report)
+        }
+        CliCommand.Backup { out_dir, home_dir, config_path, cipher_override, secret_env } => {
+            let root = resolve_home(home_dir)?
+            let cfg = load_or_default_config(config_path)?
+            let eff_cipher = cipher_override ?? cfg.cipher
+            let secret = read_secret_from_env_or_stdin(secret_env, eff_cipher)?
+            let summary = bloot_core.run_backup(bloot_core.BackupOptions {
+                home_dir: root
+                out_dir: out_dir.clone()
+                config: cfg
+                secret: secret
+            })?
+            format_backup_summary(summary)
+        }
+        CliCommand.Verify { backup_dir, cipher, secret_env, drop_cache } => {
+            let secret = read_secret_from_env_or_stdin(secret_env, cipher)?
+            let report = bloot_core.run_verify(bloot_core.VerifyOptions {
+                backup_dir: backup_dir.clone()
+                secret: secret
+                work_dir: work_dir.clone()
+                drop_cache: drop_cache
+            })?
+            format_verify_summary(report)
+        }
+        CliCommand.Restore { backup_dir, target_home, cipher, secret_env, apply } => {
+            let target = resolve_home(target_home)?
+            let secret = read_secret_from_env_or_stdin(secret_env, cipher)?
+            let ts = utc_restore_timestamp()
+            let report = bloot_core.run_restore(bloot_core.RestoreOptions {
+                backup_dir: backup_dir.clone()
+                target_home: target
+                secret: secret
+                timestamp: ts
+                work_dir: work_dir.clone()
+                dry_run: !apply
+            })?
+            format_restore_summary(report)
+        }
+    }
+}
+
+priv fn command_cipher(cmd: CliCommand) -> bloot_core.CipherKind needs { std.sys.Fs } {
+    match cmd {
+        CliCommand.Backup { config_path, cipher_override, .. } => {
+            if cipher_override is .Some(c) {
+                return c
+            }
+            match try load_or_default_config(config_path) {
+                .Ok(cfg) => cfg.cipher
+                .Err(_) => bloot_core.CipherKind.Gpg
+            }
+        }
+        CliCommand.Verify { cipher, .. } => cipher
+        CliCommand.Restore { cipher, .. } => cipher
+        _ => bloot_core.CipherKind.Gpg
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, bloot_core.PosixModes } {
+        let args = std.os.args()
+        let cmd = parse_cli_args(args) catch {
+            CliUsageError { msg } => {
+                std.sys.Stdio.eprintln("bloot: $msg")
+                return 2u8
+            }
+        }
+        let work_tmp = std.r#test.TempDir.with_prefix("bloot_work_") catch {
+            e => {
+                std.sys.Stdio.eprintln("bloot: failed to create temp work dir: $e")
+                return 1u8
+            }
+        }
+        defer { let _ = try std.r#test.TempDir.close(move work_tmp) }
+        let work_dir = work_tmp.path()
+        bloot_core.FileModes.chmod_path_nofollow(work_dir, 0o700u32) catch {
+            e => {
+                std.sys.Stdio.eprintln("bloot: failed to secure temp work dir: $e")
+                return 1u8
+            }
+        }
+
+        let cipher = command_cipher(cmd)
+        let out_res = match cipher {
+            bloot_core.CipherKind.Gpg => {
+                provide { bloot_core.GpgCrypto } {
+                    try execute_with_codec(cmd, work_dir)
+                }
+            }
+            bloot_core.CipherKind.Age => {
+                provide { bloot_core.AgeIdentityCrypto } {
+                    try execute_with_codec(cmd, work_dir)
+                }
+            }
+        }
+        match out_res {
+            .Ok(text) => {
+                std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bloot: stdout error: $e")
+                        return 1u8
+                    }
+                }
+                0u8
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("bloot: error: $err")
+                1u8
+            }
+        }
+    }
 }

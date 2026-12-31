@@ -1,0 +1,229 @@
+namespace bloot_core
+
+@derive(Eq, Show, Copy)
+pub enum CipherKind {
+    Gpg
+    Age
+}
+
+@derive(Eq, Show)
+pub struct BlootConfig {
+    pub cipher: CipherKind
+    pub include: Vec<str>
+    pub exclude: Vec<str>
+    pub zstd_window_log: u32 = 17u32
+    pub max_restore_bytes: u64 = 0u64
+    pub verify_drop_cache: bool = true
+    pub emergency_script: bool = true
+}
+
+pub fn default_config() -> BlootConfig {
+    BlootConfig {
+        cipher: CipherKind.Gpg
+        include: ["Documents", "Pictures", "Projects", ".ssh", ".gitconfig", ".config"]
+        exclude: [
+            ".cache",
+            "node_modules",
+            ".local/share/Trash",
+            "bloodboot-replaced",
+            "*.img",
+            "*.qcow2",
+            "*.iso",
+            "*.vdi",
+            "*.vmdk",
+        ]
+        zstd_window_log: 17u32
+        max_restore_bytes: 0u64
+        verify_drop_cache: true
+        emergency_script: true
+    }
+}
+
+priv fn parse_str_array(val: toml.Value, field_name: str) -> Vec<str> fails { BlootError } {
+    let toml.Value.Array { items } = val else {
+        fail BlootError.ConfigInvalid { detail: "field '$field_name' must be an array of strings" }
+    }
+    let out: Vec<str> = []
+    for item in items {
+        let toml.Value.Str { v } = item else {
+            fail BlootError.ConfigInvalid { detail: "field '$field_name' must contain only strings" }
+        }
+        out.push(v.clone())
+    }
+    out
+}
+
+pub fn parse_config(toml_text: str) -> BlootConfig fails { BlootError } {
+    let doc = toml.parse(toml_text) catch {
+        e => fail BlootError.Toml { err: e }
+    }
+    let toml.Value.Table { entries: root_entries } = doc else {
+        fail BlootError.ConfigInvalid { detail: "root TOML document must be a table" }
+    }
+
+    let cfg = default_config()
+    for entry in root_entries {
+        match entry.key {
+            "version" => {
+                let toml.Value.Int { v } = entry.value else {
+                    fail BlootError.ConfigInvalid { detail: "version must be an integer" }
+                }
+                if v != 1i64 {
+                    fail BlootError.ConfigInvalid { detail: "unsupported config version $v (expected 1)" }
+                }
+            }
+            "backup" => {
+                let toml.Value.Table { entries: b_entries } = entry.value else {
+                    fail BlootError.ConfigInvalid { detail: "[backup] must be a table" }
+                }
+                for be in b_entries {
+                    match be.key {
+                        "cipher" => {
+                            let toml.Value.Str { v } = be.value else {
+                                fail BlootError.ConfigInvalid { detail: "backup.cipher must be a string" }
+                            }
+                            match v {
+                                "gpg" => cfg.cipher = CipherKind.Gpg
+                                "age" => cfg.cipher = CipherKind.Age
+                                _ => fail BlootError.ConfigInvalid { detail: "unsupported backup.cipher '$v' (use 'gpg' or 'age')" }
+                            }
+                        }
+                        "include" => {
+                            let inc = parse_str_array(be.value, "backup.include")?
+                            for p in inc {
+                                validate_rel_path(p) catch {
+                                    _ => fail BlootError.ConfigInvalid { detail: "unsafe path in backup.include: '$p'" }
+                                }
+                            }
+                            cfg.include = inc
+                        }
+                        "exclude" => {
+                            let exc = parse_str_array(be.value, "backup.exclude")?
+                            for pat in exc {
+                                if pat.is_empty() {
+                                    fail BlootError.ConfigInvalid { detail: "empty pattern in backup.exclude" }
+                                }
+                            }
+                            cfg.exclude = exc
+                        }
+                        "zstd_window_log" => {
+                            let toml.Value.Int { v } = be.value else {
+                                fail BlootError.ConfigInvalid { detail: "backup.zstd_window_log must be an integer" }
+                            }
+                            if v < 10i64 || v > 23i64 {
+                                fail BlootError.ConfigInvalid { detail: "backup.zstd_window_log must be between 10 and 23" }
+                            }
+                            cfg.zstd_window_log = v.to_u64().to_u32()
+                        }
+                        "max_restore_bytes" => {
+                            let toml.Value.Int { v } = be.value else {
+                                fail BlootError.ConfigInvalid { detail: "backup.max_restore_bytes must be an integer" }
+                            }
+                            if v < 0i64 {
+                                fail BlootError.ConfigInvalid { detail: "backup.max_restore_bytes must be non-negative" }
+                            }
+                            cfg.max_restore_bytes = v.to_u64()
+                        }
+                        "verify_drop_cache" => {
+                            let toml.Value.Bool { v } = be.value else {
+                                fail BlootError.ConfigInvalid { detail: "backup.verify_drop_cache must be a boolean" }
+                            }
+                            cfg.verify_drop_cache = v
+                        }
+                        "emergency_script" => {
+                            let toml.Value.Bool { v } = be.value else {
+                                fail BlootError.ConfigInvalid { detail: "backup.emergency_script must be a boolean" }
+                            }
+                            cfg.emergency_script = v
+                        }
+                        _ => fail BlootError.ConfigInvalid { detail: "unknown key in [backup]: '${be.key}'" }
+                    }
+                }
+            }
+            _ => fail BlootError.ConfigInvalid { detail: "unknown top-level key: '${entry.key}'" }
+        }
+    }
+    cfg
+}
+
+pub fn load_config(path: str) -> BlootConfig needs { std.sys.Fs } fails { BlootError } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: ep } => fail BlootError.Io { err: std.sys.IoError { kind: kind, path: ep } }
+        std.Malformed { at } => fail BlootError.Utf8 { err: std.Malformed { at: at } }
+    }
+    parse_config(text)?
+}
+
+priv fn push_toml_str_array(mut out: str, key: str, items: Vec<str>) {
+    out.push("$key = [")
+    for i in 0..items.len() {
+        if i > 0 {
+            out.push(", ")
+        }
+        out.push(toml.format_toml_string(items[i]))
+    }
+    out.push("]\n")
+}
+
+pub fn render_config(cfg: BlootConfig) -> str {
+    let cipher_str = match cfg.cipher {
+        CipherKind.Gpg => "gpg"
+        CipherKind.Age => "age"
+    }
+    let out = "version = 1\n\n[backup]\n"
+    out.push("cipher = ${toml.format_toml_string(cipher_str)}\n")
+    push_toml_str_array(mut out, "include", cfg.include)
+    push_toml_str_array(mut out, "exclude", cfg.exclude)
+    out.push("zstd_window_log = ${cfg.zstd_window_log}\n")
+    out.push("max_restore_bytes = ${cfg.max_restore_bytes}\n")
+    let drop_s = if cfg.verify_drop_cache { "true" } else { "false" }
+    let emg_s = if cfg.emergency_script { "true" } else { "false" }
+    out.push("verify_drop_cache = $drop_s\n")
+    out.push("emergency_script = $emg_s\n")
+    toml.format(out) catch {
+        toml.Error { .. } => out
+    }
+}
+
+priv fn match_pattern(rel_path: str, parts: Vec<str>, base: str, raw_pat: str) -> bool {
+    let pat = raw_pat.trim()
+    if pat.is_empty() {
+        return false
+    }
+    if pat.ends_with("/**") {
+        let prefix = pat[0..pat.len() - 3]
+        return rel_path == prefix || rel_path.starts_with("$prefix/")
+    }
+    if pat.ends_with("/") {
+        let prefix = pat[0..pat.len() - 1]
+        return rel_path == prefix || rel_path.starts_with("$prefix/")
+    }
+    if pat.starts_with("*") && !pat.contains("/") {
+        let suffix = pat[1..pat.len()]
+        return base.ends_with(suffix)
+    }
+    if pat.ends_with("*") && !pat.contains("/") {
+        let prefix = pat[0..pat.len() - 1]
+        return base.starts_with(prefix)
+    }
+    if pat.contains("/") {
+        return rel_path == pat || rel_path.starts_with("$pat/")
+    }
+    for seg in parts {
+        if seg == pat {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_excluded(rel_path: str, patterns: Vec<str>) -> bool {
+    let parts = rel_path.split("/")
+    let base = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    for pat in patterns {
+        if match_pattern(rel_path, parts, base, pat) {
+            return true
+        }
+    }
+    false
+}

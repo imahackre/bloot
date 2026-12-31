@@ -34,18 +34,15 @@ USB (GPT, UEFI x86-64)
 - `core/` (`bloot_core`): pure archive, compression, encryption, verification, USB safety gate, and GRUB menu engine.
 - `cli/` (`bloot`): portable CLI and `pkg/tui` fallback binary with zero GPU or desktop library dependencies.
 - `gui/` (`bloot_gui`, Stage 3): native desktop interface built on Blood `pkg/ui` and selected components adapted from [withden/blood-ui](https://github.com/withden/blood-ui).
-- `docs/`: design notes and test specifications ([architecture.md](docs/architecture.md), [testing-plan.md](docs/testing-plan.md), [stage-0-report.md](docs/stage-0-report.md)).
+- `docs/`: design notes and test specifications ([architecture.md](docs/architecture.md), [testing-plan.md](docs/testing-plan.md), [stage-0-report.md](docs/stage-0-report.md), [stage-1-report.md](docs/stage-1-report.md)).
 
 ## Current status
 
-Stage 0 is complete on `blood 0.0.28`:
+Stage 1 is complete on `blood 0.0.28` (`25/25` workspace tests passing, `200/200` `SimFs` crash/fault seeds passing, `0` lint findings, `blood build bloot.main` clean):
 
-- Workspace scaffolded at `core/` and `cli/` with `tar` and `verify` locked.
-- Verified `pkg/tar` PAX round-trips and parent-escape rejection (`PathRejected`).
-- Verified streaming `std.compress.zstd` compression and decompression plus interoperability with system `zstd` and GNU `tar`.
-- Verified POSIX permission restoration (`0700`, `0600`, `0755`) across `umask` via `std.os.fchmod`, plus valid and broken symlink preservation via `std.sys.Fs.lstat` and `read_link`.
-- Verified external encryption round-trip, wrong-passphrase rejection, and single-bit ciphertext tamper rejection over `std.sys.spawn_io` stdin piping.
-- Audited `withden/blood-ui` (`8e6415f`) for Stage 3 integration (see [docs/stage-0-report.md](docs/stage-0-report.md)).
+- Implemented `bloot_core` modules for `bloot.toml` config (`pkg/toml`), path and symlink safety, deterministic `$HOME` scanning, streaming PAX tar + zstd backup with TOCTOU checks and 2-phase crash-safe commit, SHA-256 `manifest.txt`, page-cache-bypassing `verify`, conflict-preserving `restore` with dry-run preview and `.ssh` hardening, `EMERGENCY-RESTORE.sh` generation, and external `gpg` (passphrase stdin) plus `age` (identity stdin) encryption.
+- Wired working Stage 1 CLI commands in `cli/` (`config init`, `scan`, `backup`, `verify`, `restore --dry-run/--apply`) and verified them with a live `/tmp` CLI smoke test.
+- Verified Layer 0 (`MemFs`, `std.sim.sim_fs_cut_sweep` on backup overwrite and restore conflict, 200-seed `SimFsFaults` fuzzing, `pkg/verify` lifecycle `Spec.explore` + `ReachTracker` + 6-mutant `verify.breaks` gate, randomized tree `verify.property`) and Layer 2 (all 10 hostile tarballs, all 7 real-`gpg` bit-flip checks, real `age-keygen` round-trip, messy home with `mkfifo`/`0444`/`0555`, and deterministic TOCTOU mutation). See [docs/stage-1-report.md](docs/stage-1-report.md).
 
 ## Host prerequisites
 

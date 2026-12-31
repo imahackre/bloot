@@ -1,0 +1,113 @@
+namespace bloot_core
+
+@derive(Eq, Show)
+pub enum BlootError {
+    ConfigInvalid { detail: str }
+    UnsafePath { path: str }
+    UnsafeSymlink { path: str, target: str }
+    SymlinkAncestor { path: str, ancestor: str }
+    UnsupportedEntry { path: str, kind: str }
+    DecompressionBomb { limit: u64, seen: u64 }
+    TrailingData { path: str }
+    ManifestInvalid { line: u64, detail: str }
+    ManifestMismatch { path: str, detail: str }
+    ArchiveChecksumMismatch { expected: str, actual: str }
+    ArchiveSizeMismatch { expected: u64, actual: u64 }
+    MissingEntry { path: str }
+    UnexpectedEntry { path: str }
+    MissingArchive { dir: str }
+    CryptoFailed { tool: str, code: u8, stderr: str }
+    EmptyPassphrase
+    ToolMissing { tool: str }
+    FileChangedDuringBackup { path: str, expected_len: u64, actual_len: u64 }
+    Io { err: std.sys.IoError }
+    Tar { err: tar.Error }
+    ZstdEncode { err: std.compress.zstd.EncodeError }
+    ZstdDecode { err: std.compress.zstd.Error }
+    Toml { err: toml.Error }
+    Errno { err: std.os.Errno }
+    Utf8 { err: std.Malformed }
+}
+
+pub shareable service FileModes {
+    fn chmod_fd(fd: view std.os.Fd, mode: u32) fails { BlootError }
+    fn chmod_path_nofollow(path: str, mode: u32) fails { BlootError }
+}
+
+pub layer PosixModes: FileModes needs { std.sys.Fs, std.os.Libc } {
+    fn chmod_fd(fd: view std.os.Fd, mode: u32) fails { BlootError } {
+        if std.sys.Fs.native_fd(fd) is .Some(_) {
+            let raw = fd.borrow().raw_fd()
+            std.os.fchmod(raw, mode & 0o777u32) catch {
+                e => fail BlootError.Errno { err: e }
+            }
+        }
+    }
+
+    fn chmod_path_nofollow(path: str, mode: u32) fails { BlootError } {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        let ch_err: Option<BlootError> = .None
+        if std.sys.Fs.native_fd(fd) is .Some(_) {
+            let raw = fd.borrow().raw_fd()
+            std.os.fchmod(raw, mode & 0o777u32) catch {
+                e => ch_err = .Some(BlootError.Errno { err: e })
+            }
+        }
+        close_fd_or_fail(move fd, move ch_err)?
+    }
+}
+
+pub layer NoopModes: FileModes {
+    fn chmod_fd(_fd: view std.os.Fd, _mode: u32) fails { BlootError } {
+    }
+
+    fn chmod_path_nofollow(_path: str, _mode: u32) fails { BlootError } {
+    }
+}
+
+pub fn close_fd_or_fail(move fd: std.os.Fd, move prev: Option<BlootError>) needs { std.sys.Fs } fails { BlootError } {
+    let close_res = try std.sys.Fs.close(move fd)
+    if prev is .Some(err) {
+        fail err
+    }
+    match close_res {
+        .Ok(_) => ()
+        .Err(e) => fail BlootError.Io { err: e }
+    }
+}
+
+pub fn close_opt_fd_or_fail(move opt: Option<std.os.Fd>, move prev: Option<BlootError>) needs { std.sys.Fs } fails { BlootError } {
+    match move opt {
+        .Some(fd) => close_fd_or_fail(move fd, move prev)?
+        .None => {
+            if prev is .Some(err) {
+                fail err
+            }
+        }
+    }
+}
+
+pub fn sync_dir_path(dir: str) needs { std.sys.Fs } fails { BlootError } {
+    let os_dir = std.path.OsPath.from_str(dir)
+    std.sys.Fs.sync_dir_os(os_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let removed = match try std.sys.Fs.remove(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let _ = removed
+}
+
+pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
+    let removed = match try std.sys.Fs.remove_tree(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let _ = removed
+}

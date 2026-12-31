@@ -1,0 +1,627 @@
+namespace bloot_core
+
+pub struct BackupOptions {
+    pub home_dir: str
+    pub out_dir: str
+    pub config: BlootConfig
+    pub secret: str
+}
+
+@derive(Eq, Show)
+pub struct BackupSummary {
+    pub archive_path: str
+    pub manifest_path: str
+    pub archive_size: u64
+    pub archive_sha256: str
+    pub file_count: u64
+    pub dir_count: u64
+    pub symlink_count: u64
+    pub total_bytes: u64
+    pub skipped_count: u64
+}
+
+priv fn backup_archive_name(ext: str) -> str {
+    "backup.tar.zst.$ext"
+}
+
+priv fn push_encoded_bloot(
+    mut enc: std.compress.zstd.Encoder,
+    mut tar_buf: Vec<u8>,
+    mut zst_buf: Vec<u8>,
+    out_fd: std.os.Fd,
+) needs { std.sys.Fs } fails { BlootError } {
+    if tar_buf.is_empty() {
+        return
+    }
+    enc.push(tar_buf.view_of(), mut zst_buf)
+    tar_buf.clear()
+    if !zst_buf.is_empty() {
+        std.sys.Fs.write_all(out_fd, zst_buf.view_of()) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        zst_buf.clear()
+    }
+}
+
+priv fn write_bytes_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { BlootError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let op_err: Option<BlootError> = .None
+    std.sys.Fs.write_all(fd, data) catch {
+        e => op_err = .Some(BlootError.Io { err: e })
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move fd, move op_err)?
+}
+
+priv fn write_bytes_synced_with_mode(path: str, data: [u8], mode: u32) needs { std.sys.Fs, FileModes } fails { BlootError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let op_err: Option<BlootError> = .None
+    std.sys.Fs.write_all(fd, data) catch {
+        e => op_err = .Some(BlootError.Io { err: e })
+    }
+    if op_err.is_none() {
+        FileModes.chmod_fd(fd, mode) catch {
+            e => op_err = .Some(e)
+        }
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move fd, move op_err)?
+}
+
+priv fn copy_file_durable(src: str, dst: str) needs { std.sys.Fs } fails { BlootError } {
+    let tmp = "$dst.copy.tmp"
+    let in_fd = std.sys.Fs.open(src, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let out_fd = std.sys.Fs.open(tmp, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close_quiet(move in_fd)
+            fail BlootError.Io { err: e }
+        }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let op_err: Option<BlootError> = .None
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        std.sys.Fs.write_all(out_fd, chunk.view_of()) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(out_fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    let in_close = try std.sys.Fs.close(move in_fd)
+    if op_err.is_none() {
+        if in_close is .Err(e) {
+            op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    let out_res = try close_fd_or_fail(move out_fd, move op_err)
+    if out_res is .Err(e) {
+        remove_quiet(tmp)
+        fail e
+    }
+    std.sys.Fs.rename(tmp, dst) catch {
+        e => {
+            remove_quiet(tmp)
+            fail BlootError.Io { err: e }
+        }
+    }
+}
+
+priv fn check_pair_matches_manifest(archive_path: str, manifest_path: str) -> bool needs { std.sys.Fs } fails { BlootError } {
+    let exists_arc = std.sys.Fs.exists(archive_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let exists_man = std.sys.Fs.exists(manifest_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    if !exists_arc || !exists_man {
+        return false
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail BlootError.Io { err: std.sys.IoError { kind: kind, path: path } }
+        std.Malformed { at } => fail BlootError.Utf8 { err: std.Malformed { at: at } }
+    }
+    let m = parse_manifest(text)?
+    let (actual_sha, actual_sz) = sha256_file_hex(archive_path)?
+    actual_sz == m.archive_size && actual_sha == m.archive_sha256
+}
+
+priv fn pair_matches_manifest(archive_path: str, manifest_path: str) -> bool needs { std.sys.Fs } {
+    match try check_pair_matches_manifest(archive_path, manifest_path) {
+        .Ok(matched) => matched
+        .Err(_) => false
+    }
+}
+
+pub fn recover_backup_dir(out_dir: str, ext: str) -> bool needs { std.sys.Fs } fails { BlootError } {
+    let arc_name = backup_archive_name(ext)
+    let arc_path = std.path.join(out_dir, arc_name)
+    let man_path = std.path.join(out_dir, "manifest.txt")
+    let arc_tmp = "$arc_path.tmp"
+    let man_tmp = "$man_path.tmp"
+    let stage_path = std.path.join(out_dir, ".backup.tar.zst.stage")
+    let emg_tmp = std.path.join(out_dir, "EMERGENCY-RESTORE.sh.tmp")
+    let prev_dir = std.path.join(out_dir, ".prev")
+    let prev_arc = std.path.join(prev_dir, arc_name)
+    let prev_man = std.path.join(prev_dir, "manifest.txt")
+
+    // Case 1: Active archive and manifest already form a consistent pair.
+    if pair_matches_manifest(arc_path, man_path) {
+        remove_quiet(stage_path)
+        remove_quiet(arc_tmp)
+        remove_quiet(man_tmp)
+        remove_quiet(emg_tmp)
+        remove_tree_quiet(prev_dir)
+        sync_dir_path(out_dir)?
+        return true
+    }
+
+    // Case 2: Interrupted right after archive rename, before manifest rename.
+    if pair_matches_manifest(arc_path, man_tmp) {
+        std.sys.Fs.rename(man_tmp, man_path) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        sync_dir_path(out_dir)?
+        remove_quiet(stage_path)
+        remove_quiet(arc_tmp)
+        remove_quiet(emg_tmp)
+        remove_tree_quiet(prev_dir)
+        sync_dir_path(out_dir)?
+        return true
+    }
+
+    // Case 3: Roll back from durable .prev snapshot.
+    if pair_matches_manifest(prev_arc, prev_man) {
+        copy_file_durable(prev_arc, arc_path)?
+        sync_dir_path(out_dir)?
+        copy_file_durable(prev_man, man_path)?
+        sync_dir_path(out_dir)?
+        remove_quiet(stage_path)
+        remove_quiet(arc_tmp)
+        remove_quiet(man_tmp)
+        remove_quiet(emg_tmp)
+        remove_tree_quiet(prev_dir)
+        sync_dir_path(out_dir)?
+        return true
+    }
+
+    // Case 4: No complete prior backup; clean up partial staging files.
+    remove_quiet(stage_path)
+    remove_quiet(arc_tmp)
+    remove_quiet(man_tmp)
+    remove_quiet(emg_tmp)
+    remove_tree_quiet(prev_dir)
+    false
+}
+
+priv fn pack_scanned_entries(
+    home_dir: str,
+    scan: ScanReport,
+    stage_path: str,
+    window_log: u32,
+) -> (Vec<ManifestEntry>, u64) needs { std.sys.Fs } fails { BlootError } {
+    let out_fd = std.sys.Fs.open(stage_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+    let enc_opts = std.compress.zstd.EncodeOptions {
+        window_log: window_log.to_u64()
+        checksum: true
+        content_size: .None
+    }
+    let enc = std.compress.zstd.Encoder.with_options(enc_opts)
+    let tar_buf: Vec<u8> = []
+    let zst_buf: Vec<u8> = []
+    let manifest_entries: Vec<ManifestEntry> = []
+    let total_bytes: u64 = 0u64
+    let op_err: Option<BlootError> = .None
+
+    for entry in scan.entries {
+        if op_err.is_some() {
+            break
+        }
+        let abs_path = std.path.join(home_dir, entry.rel_path)
+        match entry.kind {
+            EntryKind.Dir => {
+                let hdr = tar.Header {
+                    path: entry.rel_path.clone()
+                    kind: tar.Kind.Directory
+                    mode: sanitize_mode(entry.mode)
+                }
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => {
+                        op_err = .Some(BlootError.Tar { err: e })
+                        break
+                    }
+                }
+                writer.end_entry(mut tar_buf) catch {
+                    e => {
+                        op_err = .Some(BlootError.Tar { err: e })
+                        break
+                    }
+                }
+                push_encoded_bloot(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                    e => {
+                        op_err = .Some(e)
+                        break
+                    }
+                }
+                manifest_entries.push(ManifestEntry {
+                    kind: EntryKind.Dir
+                    mode: sanitize_mode(entry.mode)
+                    size: 0u64
+                    sha256: ""
+                    link_target: ""
+                    path: entry.rel_path.clone()
+                })
+            }
+            EntryKind.Symlink => {
+                let hdr = tar.Header {
+                    path: entry.rel_path.clone()
+                    link: entry.link_target.clone()
+                    kind: tar.Kind.Symlink
+                    mode: 0o777u32
+                }
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => {
+                        op_err = .Some(BlootError.Tar { err: e })
+                        break
+                    }
+                }
+                writer.end_entry(mut tar_buf) catch {
+                    e => {
+                        op_err = .Some(BlootError.Tar { err: e })
+                        break
+                    }
+                }
+                push_encoded_bloot(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                    e => {
+                        op_err = .Some(e)
+                        break
+                    }
+                }
+                manifest_entries.push(ManifestEntry {
+                    kind: EntryKind.Symlink
+                    mode: 0o777u32
+                    size: 0u64
+                    sha256: ""
+                    link_target: entry.link_target.clone()
+                    path: entry.rel_path.clone()
+                })
+            }
+            EntryKind.File => {
+                let in_fd = std.sys.Fs.open(abs_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+                    e => {
+                        op_err = .Some(BlootError.Io { err: e })
+                        break
+                    }
+                }
+                let fstat_before = std.sys.Fs.stat_fd(in_fd) catch {
+                    e => {
+                        std.sys.Fs.close_quiet(move in_fd)
+                        op_err = .Some(BlootError.Io { err: e })
+                        break
+                    }
+                }
+                if fstat_before.kind != std.sys.FileKind.File {
+                    std.sys.Fs.close_quiet(move in_fd)
+                    op_err = .Some(BlootError.FileChangedDuringBackup {
+                        path: entry.rel_path.clone()
+                        expected_len: entry.size
+                        actual_len: 0u64
+                    })
+                    break
+                }
+                let declared = fstat_before.len
+                let clean_mode = stat_mode_or_default(fstat_before)
+                let hdr = tar.Header {
+                    path: entry.rel_path.clone()
+                    kind: tar.Kind.Regular
+                    size: declared
+                    mode: clean_mode
+                }
+                let file_err: Option<BlootError> = .None
+                writer.begin_entry(hdr, mut tar_buf) catch {
+                    e => file_err = .Some(BlootError.Tar { err: e })
+                }
+                if file_err.is_none() {
+                    push_encoded_bloot(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                        e => file_err = .Some(e)
+                    }
+                }
+
+                let hasher = std.crypto.Sha256.new()
+                let chunk = std.bytes.Bytes.with_capacity(65536)
+                let bytes_read: u64 = 0u64
+                while file_err.is_none() {
+                    chunk.clear()
+                    let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+                        e => {
+                            file_err = .Some(BlootError.Io { err: e })
+                            break
+                        }
+                    }
+                    if n == 0u64 {
+                        break
+                    }
+                    bytes_read += n
+                    if bytes_read > declared {
+                        file_err = .Some(BlootError.FileChangedDuringBackup {
+                            path: entry.rel_path.clone()
+                            expected_len: declared
+                            actual_len: bytes_read
+                        })
+                        break
+                    }
+                    hasher.update(chunk.view_of())
+                    writer.write_data(chunk.view_of(), mut tar_buf) catch {
+                        e => {
+                            file_err = .Some(BlootError.Tar { err: e })
+                            break
+                        }
+                    }
+                    push_encoded_bloot(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                        e => {
+                            file_err = .Some(e)
+                            break
+                        }
+                    }
+                }
+
+                if file_err.is_none() && bytes_read != declared {
+                    file_err = .Some(BlootError.FileChangedDuringBackup {
+                        path: entry.rel_path.clone()
+                        expected_len: declared
+                        actual_len: bytes_read
+                    })
+                }
+                if file_err.is_none() {
+                    let fstat_after = std.sys.Fs.stat_fd(in_fd) catch {
+                        e => {
+                            file_err = .Some(BlootError.Io { err: e })
+                            fstat_before
+                        }
+                    }
+                    if file_err.is_none() && fstat_after.len != declared {
+                        file_err = .Some(BlootError.FileChangedDuringBackup {
+                            path: entry.rel_path.clone()
+                            expected_len: declared
+                            actual_len: fstat_after.len
+                        })
+                    }
+                }
+
+                let close_res = try close_fd_or_fail(move in_fd, move file_err)
+                if close_res is .Err(e) {
+                    op_err = .Some(e)
+                    break
+                }
+                writer.end_entry(mut tar_buf) catch {
+                    e => {
+                        op_err = .Some(BlootError.Tar { err: e })
+                        break
+                    }
+                }
+                push_encoded_bloot(mut enc, mut tar_buf, mut zst_buf, out_fd) catch {
+                    e => {
+                        op_err = .Some(e)
+                        break
+                    }
+                }
+                let digest = hasher.finish()
+                let hex = std.enc.hex_32(digest)
+                total_bytes += declared
+                manifest_entries.push(ManifestEntry {
+                    kind: EntryKind.File
+                    mode: clean_mode
+                    size: declared
+                    sha256: hex
+                    link_target: ""
+                    path: entry.rel_path.clone()
+                })
+            }
+        }
+    }
+
+    if op_err.is_none() {
+        tar.Writer.finish(move writer, mut tar_buf) catch {
+            e => op_err = .Some(BlootError.Tar { err: e })
+        }
+    }
+    if op_err.is_none() && !tar_buf.is_empty() {
+        enc.push(tar_buf.view_of(), mut zst_buf)
+        tar_buf.clear()
+    }
+    if op_err.is_none() {
+        std.compress.zstd.Encoder.finish(move enc, mut zst_buf) catch {
+            e => op_err = .Some(BlootError.ZstdEncode { err: e })
+        }
+    }
+    if op_err.is_none() && !zst_buf.is_empty() {
+        std.sys.Fs.write_all(out_fd, zst_buf.view_of()) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(out_fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move out_fd, move op_err)?
+    (manifest_entries, total_bytes)
+}
+
+pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, CryptoCodec, FileModes } fails { BlootError } {
+    if opts.secret.is_empty() {
+        fail BlootError.EmptyPassphrase
+    }
+    std.sys.Fs.make_dir_all(opts.out_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let ext = CryptoCodec.extension()
+    let cipher_name = CryptoCodec.cipher_name()
+    let _ = recover_backup_dir(opts.out_dir, ext)?
+
+    let scan = scan_home(opts.home_dir, opts.config)?
+    let arc_name = backup_archive_name(ext)
+    let arc_path = std.path.join(opts.out_dir, arc_name)
+    let man_path = std.path.join(opts.out_dir, "manifest.txt")
+    let stage_path = std.path.join(opts.out_dir, ".backup.tar.zst.stage")
+    let arc_tmp = "$arc_path.tmp"
+    let man_tmp = "$man_path.tmp"
+    let emg_path = std.path.join(opts.out_dir, "EMERGENCY-RESTORE.sh")
+    let emg_tmp = "$emg_path.tmp"
+    let prev_dir = std.path.join(opts.out_dir, ".prev")
+    let prev_arc = std.path.join(prev_dir, arc_name)
+    let prev_man = std.path.join(prev_dir, "manifest.txt")
+
+    let pack_res = try pack_scanned_entries(opts.home_dir, scan, stage_path, opts.config.zstd_window_log)
+    let (manifest_entries, total_bytes) = match pack_res {
+        .Ok(v) => v
+        .Err(e) => {
+            remove_quiet(stage_path)
+            fail e
+        }
+    }
+
+    let enc_res = try CryptoCodec.encrypt_file(stage_path, arc_tmp, opts.secret)
+    remove_quiet(stage_path)
+    if enc_res is .Err(e) {
+        remove_quiet(arc_tmp)
+        fail e
+    }
+
+    // Ensure encrypted temp archive is synced before computing manifest hash.
+    let sync_arc_fd = std.sys.Fs.open(arc_tmp, std.sys.OpenHow.ReadWrite) catch {
+        e => {
+            remove_quiet(arc_tmp)
+            fail BlootError.Io { err: e }
+        }
+    }
+    let sync_err: Option<BlootError> = .None
+    std.sys.Fs.sync(sync_arc_fd, std.os.SyncMode.Stable) catch {
+        e => sync_err = .Some(BlootError.Io { err: e })
+    }
+    let sync_close = try close_fd_or_fail(move sync_arc_fd, move sync_err)
+    if sync_close is .Err(e) {
+        remove_quiet(arc_tmp)
+        fail e
+    }
+
+    let (arc_sha, arc_size) = sha256_file_hex(arc_tmp) catch {
+        e => {
+            remove_quiet(arc_tmp)
+            fail e
+        }
+    }
+
+    let manifest = Manifest {
+        version: 1u32
+        cipher: cipher_name.clone()
+        archive_name: arc_name.clone()
+        archive_size: arc_size
+        archive_sha256: arc_sha.clone()
+        total_bytes: total_bytes
+        entries: manifest_entries
+    }
+    let man_text = render_manifest(manifest)
+    let man_bytes = std.bytes.of_str(man_text)
+    write_bytes_synced(man_tmp, man_bytes.view_of()) catch {
+        e => {
+            remove_quiet(arc_tmp)
+            remove_quiet(man_tmp)
+            fail e
+        }
+    }
+
+    if opts.config.emergency_script {
+        let emg_text = render_emergency_restore_script(arc_name, cipher_name)
+        let emg_bytes = std.bytes.of_str(emg_text)
+        write_bytes_synced_with_mode(emg_tmp, emg_bytes.view_of(), 0o755u32) catch {
+            e => {
+                remove_quiet(arc_tmp)
+                remove_quiet(man_tmp)
+                remove_quiet(emg_tmp)
+                fail e
+            }
+        }
+    }
+
+    sync_dir_path(opts.out_dir)?
+
+    // Snapshot existing valid backup into .prev/ before replacing active names.
+    if pair_matches_manifest(arc_path, man_path) {
+        std.sys.Fs.make_dir_all(prev_dir) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        sync_dir_path(opts.out_dir)?
+        copy_file_durable(arc_path, prev_arc)?
+        copy_file_durable(man_path, prev_man)?
+        sync_dir_path(prev_dir)?
+        sync_dir_path(opts.out_dir)?
+    }
+
+    // 2-phase commit: archive rename, then manifest rename, syncing dir after each.
+    std.sys.Fs.rename(arc_tmp, arc_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    sync_dir_path(opts.out_dir)?
+
+    std.sys.Fs.rename(man_tmp, man_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    sync_dir_path(opts.out_dir)?
+
+    if opts.config.emergency_script {
+        std.sys.Fs.rename(emg_tmp, emg_path) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        sync_dir_path(opts.out_dir)?
+    }
+
+    FileModes.chmod_path_nofollow(arc_path, 0o644u32)?
+    FileModes.chmod_path_nofollow(man_path, 0o644u32)?
+
+    remove_tree_quiet(prev_dir)
+    sync_dir_path(opts.out_dir)?
+
+    BackupSummary {
+        archive_path: arc_path
+        manifest_path: man_path
+        archive_size: arc_size
+        archive_sha256: arc_sha
+        file_count: scan.file_count
+        dir_count: scan.dir_count
+        symlink_count: scan.symlink_count
+        total_bytes: total_bytes
+        skipped_count: scan.skipped.len()
+    }
+}

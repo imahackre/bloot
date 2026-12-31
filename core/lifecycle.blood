@@ -1,0 +1,355 @@
+namespace bloot_core
+
+@derive(Eq, Hash, Show, Copy)
+pub enum UsbPhase {
+    Uninit
+    Partitioned
+    BackedUp
+    IsoAdded
+    Verified
+    ReadyToWipe
+    Restored
+}
+
+@derive(Eq, Hash, Show, Copy)
+pub struct UsbState {
+    pub phase: UsbPhase
+    pub has_backup: bool
+    pub has_iso: bool
+    pub backup_dirty: bool
+    pub iso_dirty: bool
+    pub verified_clean: bool
+    pub temp_files_present: bool
+    pub backup_gen: u8
+    pub verified_backup_gen: u8
+}
+
+@derive(Eq, Show, Copy)
+pub enum UsbAction {
+    InitUsb
+    BackupOk
+    BackupFail
+    BackupCancel
+    AddIsoOk
+    AddIsoFail
+    VerifyOk
+    VerifyFail
+    MarkReadyToWipe
+    RestoreDryRun
+    RestoreOk
+    RestoreFail
+    ModifyBackup
+    ModifyIso
+}
+
+@derive(Eq, Copy)
+pub struct UsbLifecycleConfig {
+    pub skip_dirty_on_backup: bool = false
+    pub skip_verify_gate_on_wipe: bool = false
+    pub leak_temp_on_cancel: bool = false
+}
+
+pub fn usb_initial_state() -> UsbState {
+    UsbState {
+        phase: UsbPhase.Uninit
+        has_backup: false
+        has_iso: false
+        backup_dirty: false
+        iso_dirty: false
+        verified_clean: false
+        temp_files_present: false
+        backup_gen: 0u8
+        verified_backup_gen: 0u8
+    }
+}
+
+pub fn usb_action_name(a: UsbAction) -> str {
+    match a {
+        UsbAction.InitUsb => "init_usb"
+        UsbAction.BackupOk => "backup_ok"
+        UsbAction.BackupFail => "backup_fail"
+        UsbAction.BackupCancel => "backup_cancel"
+        UsbAction.AddIsoOk => "add_iso_ok"
+        UsbAction.AddIsoFail => "add_iso_fail"
+        UsbAction.VerifyOk => "verify_ok"
+        UsbAction.VerifyFail => "verify_fail"
+        UsbAction.MarkReadyToWipe => "mark_ready_to_wipe"
+        UsbAction.RestoreDryRun => "restore_dry_run"
+        UsbAction.RestoreOk => "restore_ok"
+        UsbAction.RestoreFail => "restore_fail"
+        UsbAction.ModifyBackup => "modify_backup"
+        UsbAction.ModifyIso => "modify_iso"
+    }
+}
+
+pub fn usb_legal_actions(cfg: UsbLifecycleConfig, s: UsbState, mut out: Vec<UsbAction>) {
+    if s.phase == UsbPhase.Uninit {
+        out.push(UsbAction.InitUsb)
+        return
+    }
+    out.push(UsbAction.BackupOk)
+    out.push(UsbAction.BackupFail)
+    out.push(UsbAction.BackupCancel)
+    out.push(UsbAction.AddIsoOk)
+    out.push(UsbAction.AddIsoFail)
+    if s.has_backup {
+        out.push(UsbAction.VerifyOk)
+        out.push(UsbAction.VerifyFail)
+        out.push(UsbAction.ModifyBackup)
+        out.push(UsbAction.RestoreDryRun)
+        out.push(UsbAction.RestoreOk)
+        out.push(UsbAction.RestoreFail)
+    }
+    if s.has_iso {
+        out.push(UsbAction.ModifyIso)
+    }
+    if cfg.skip_verify_gate_on_wipe {
+        if s.has_backup {
+            out.push(UsbAction.MarkReadyToWipe)
+        }
+    } else if s.has_backup && s.verified_clean && !s.backup_dirty && !s.iso_dirty && !s.temp_files_present {
+        out.push(UsbAction.MarkReadyToWipe)
+    }
+}
+
+pub fn usb_step(cfg: UsbLifecycleConfig, s: UsbState, a: UsbAction) -> Option<UsbState> {
+    match a {
+        UsbAction.InitUsb => {
+            if s.phase != UsbPhase.Uninit {
+                return .None
+            }
+            .Some(UsbState {
+                phase: UsbPhase.Partitioned
+                has_backup: false
+                has_iso: false
+                backup_dirty: false
+                iso_dirty: false
+                verified_clean: false
+                temp_files_present: false
+                backup_gen: 0u8
+                verified_backup_gen: 0u8
+            })
+        }
+        UsbAction.BackupOk => {
+            if s.phase == UsbPhase.Uninit {
+                return .None
+            }
+            let next_gen: u8 = if s.backup_gen < 2u8 { s.backup_gen + 1u8 } else { 1u8 }
+            let dirty = if cfg.skip_dirty_on_backup { false } else { true }
+            let still_verified = if cfg.skip_dirty_on_backup { s.verified_clean } else { false }
+            .Some(UsbState {
+                phase: UsbPhase.BackedUp
+                has_backup: true
+                has_iso: s.has_iso
+                backup_dirty: dirty
+                iso_dirty: s.iso_dirty
+                verified_clean: still_verified
+                temp_files_present: false
+                backup_gen: next_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.BackupFail => {
+            if s.phase == UsbPhase.Uninit {
+                return .None
+            }
+            .Some(UsbState {
+                phase: s.phase
+                has_backup: s.has_backup
+                has_iso: s.has_iso
+                backup_dirty: s.backup_dirty
+                iso_dirty: s.iso_dirty
+                verified_clean: s.verified_clean
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.BackupCancel => {
+            if s.phase == UsbPhase.Uninit {
+                return .None
+            }
+            .Some(UsbState {
+                phase: s.phase
+                has_backup: s.has_backup
+                has_iso: s.has_iso
+                backup_dirty: s.backup_dirty
+                iso_dirty: s.iso_dirty
+                verified_clean: s.verified_clean
+                temp_files_present: cfg.leak_temp_on_cancel
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.AddIsoOk => {
+            if s.phase == UsbPhase.Uninit {
+                return .None
+            }
+            .Some(UsbState {
+                phase: UsbPhase.IsoAdded
+                has_backup: s.has_backup
+                has_iso: true
+                backup_dirty: s.backup_dirty
+                iso_dirty: true
+                verified_clean: false
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.AddIsoFail => {
+            if s.phase == UsbPhase.Uninit {
+                return .None
+            }
+            .Some(s)
+        }
+        UsbAction.VerifyOk => {
+            if !s.has_backup {
+                return .None
+            }
+            .Some(UsbState {
+                phase: UsbPhase.Verified
+                has_backup: true
+                has_iso: s.has_iso
+                backup_dirty: false
+                iso_dirty: false
+                verified_clean: true
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.backup_gen
+            })
+        }
+        UsbAction.VerifyFail => {
+            if !s.has_backup {
+                return .None
+            }
+            let next_phase = if s.phase == UsbPhase.Verified || s.phase == UsbPhase.ReadyToWipe {
+                UsbPhase.BackedUp
+            } else {
+                s.phase
+            }
+            .Some(UsbState {
+                phase: next_phase
+                has_backup: true
+                has_iso: s.has_iso
+                backup_dirty: true
+                iso_dirty: s.iso_dirty
+                verified_clean: false
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: 0u8
+            })
+        }
+        UsbAction.MarkReadyToWipe => {
+            if !cfg.skip_verify_gate_on_wipe {
+                if !s.has_backup || !s.verified_clean || s.backup_dirty || s.iso_dirty || s.temp_files_present {
+                    return .None
+                }
+            } else if !s.has_backup {
+                return .None
+            }
+            .Some(UsbState {
+                phase: UsbPhase.ReadyToWipe
+                has_backup: s.has_backup
+                has_iso: s.has_iso
+                backup_dirty: s.backup_dirty
+                iso_dirty: s.iso_dirty
+                verified_clean: s.verified_clean
+                temp_files_present: s.temp_files_present
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.RestoreDryRun => {
+            if !s.has_backup {
+                return .None
+            }
+            .Some(s)
+        }
+        UsbAction.RestoreOk => {
+            if !s.has_backup {
+                return .None
+            }
+            .Some(UsbState {
+                phase: UsbPhase.Restored
+                has_backup: true
+                has_iso: s.has_iso
+                backup_dirty: s.backup_dirty
+                iso_dirty: s.iso_dirty
+                verified_clean: s.verified_clean
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.RestoreFail => {
+            if !s.has_backup {
+                return .None
+            }
+            .Some(s)
+        }
+        UsbAction.ModifyBackup => {
+            if !s.has_backup {
+                return .None
+            }
+            let next_phase = if s.phase == UsbPhase.Verified || s.phase == UsbPhase.ReadyToWipe {
+                UsbPhase.BackedUp
+            } else {
+                s.phase
+            }
+            let next_gen: u8 = if s.backup_gen < 2u8 { s.backup_gen + 1u8 } else { 1u8 }
+            .Some(UsbState {
+                phase: next_phase
+                has_backup: true
+                has_iso: s.has_iso
+                backup_dirty: true
+                iso_dirty: s.iso_dirty
+                verified_clean: false
+                temp_files_present: false
+                backup_gen: next_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+        UsbAction.ModifyIso => {
+            if !s.has_iso {
+                return .None
+            }
+            let next_phase = if s.phase == UsbPhase.Verified || s.phase == UsbPhase.ReadyToWipe {
+                UsbPhase.IsoAdded
+            } else {
+                s.phase
+            }
+            .Some(UsbState {
+                phase: next_phase
+                has_backup: s.has_backup
+                has_iso: true
+                backup_dirty: s.backup_dirty
+                iso_dirty: true
+                verified_clean: false
+                temp_files_present: false
+                backup_gen: s.backup_gen
+                verified_backup_gen: s.verified_backup_gen
+            })
+        }
+    }
+}
+
+pub fn usb_check_invariants(s: UsbState) -> Option<str> {
+    if s.phase == UsbPhase.ReadyToWipe {
+        if !s.has_backup || !s.verified_clean || s.backup_dirty || s.iso_dirty || s.verified_backup_gen != s.backup_gen {
+            return .Some("ready_to_wipe_without_clean_verify")
+        }
+    }
+    if s.phase == UsbPhase.Verified {
+        if !s.has_backup || !s.verified_clean || s.backup_dirty || s.iso_dirty || s.verified_backup_gen != s.backup_gen {
+            return .Some("verified_while_dirty")
+        }
+    }
+    if s.verified_clean && (s.backup_dirty || s.iso_dirty || !s.has_backup || s.verified_backup_gen != s.backup_gen) {
+        return .Some("verified_clean_flag_inconsistent")
+    }
+    if s.temp_files_present {
+        return .Some("dangling_temp_files")
+    }
+    .None
+}

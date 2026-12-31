@@ -1,0 +1,344 @@
+namespace bloot_core
+
+@derive(Eq, Show, Copy)
+pub enum EntryKind {
+    File
+    Dir
+    Symlink
+}
+
+@derive(Eq, Show)
+pub struct ManifestEntry {
+    pub kind: EntryKind
+    pub mode: u32
+    pub size: u64
+    pub sha256: str
+    pub link_target: str
+    pub path: str
+}
+
+@derive(Eq, Show)
+pub struct Manifest {
+    pub version: u32
+    pub cipher: str
+    pub archive_name: str
+    pub archive_size: u64
+    pub archive_sha256: str
+    pub total_bytes: u64
+    pub entries: Vec<ManifestEntry>
+}
+
+pub fn sha256_bytes_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    std.enc.hex_32(digest)
+}
+
+pub fn sha256_file_hex(path: str) -> (str, u64) needs { std.sys.Fs } fails { BlootError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total: u64 = 0u64
+    let read_err: Option<BlootError> = .None
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(fd, mut chunk, 65536) catch {
+            e => {
+                read_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher.update(chunk.view_of())
+        total += n
+    }
+    close_fd_or_fail(move fd, move read_err)?
+    let digest = hasher.finish()
+    (std.enc.hex_32(digest), total)
+}
+
+priv fn escape_manifest_field(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn unescape_manifest_field(s: str, line_no: u64) -> str fails { BlootError } {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0u64
+    while i < bs.len {
+        let b = bs[i]
+        if b == 92u8 {
+            if i + 1 >= bs.len {
+                fail BlootError.ManifestInvalid { line: line_no, detail: "dangling escape backslash" }
+            }
+            let next = bs[i + 1]
+            if next == 92u8 {
+                out.push_byte(92u8)
+            } else if next == 116u8 {
+                out.push_byte(9u8)
+            } else if next == 110u8 {
+                out.push_byte(10u8)
+            } else if next == 114u8 {
+                out.push_byte(13u8)
+            } else {
+                fail BlootError.ManifestInvalid { line: line_no, detail: "unknown escape sequence" }
+            }
+            i += 2
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    out.to_str() catch {
+        e => fail BlootError.Utf8 { err: e }
+    }
+}
+
+pub fn format_octal_mode(mode: u32) -> str {
+    let m = mode & 0o777u32
+    let d2 = (m / 64u32) % 8u32
+    let d1 = (m / 8u32) % 8u32
+    let d0 = m % 8u32
+    "0$d2$d1$d0"
+}
+
+priv fn parse_octal_mode(s: str, line_no: u64) -> u32 fails { BlootError } {
+    if s.is_empty() || s.len() > 4 {
+        fail BlootError.ManifestInvalid { line: line_no, detail: "invalid octal mode '$s'" }
+    }
+    let bs: [u8] = s
+    let acc: u32 = 0u32
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b < 48u8 || b > 55u8 {
+            fail BlootError.ManifestInvalid { line: line_no, detail: "non-octal digit in mode '$s'" }
+        }
+        acc = acc * 8u32 + (b - 48u8).to_u64().to_u32()
+    }
+    if acc > 0o777u32 {
+        fail BlootError.ManifestInvalid { line: line_no, detail: "mode exceeds 0777: '$s'" }
+    }
+    acc
+}
+
+priv fn is_valid_sha256_hex(s: str) -> bool {
+    s.len() == 64u64 && std.enc.is_lower_hex(s)
+}
+
+pub fn render_manifest(m: Manifest) -> str {
+    let out = "# bloot-manifest v1\n"
+    out.push("# cipher: ${m.cipher}\n")
+    out.push("# archive: ${m.archive_name}\n")
+    out.push("# archive-size: ${m.archive_size}\n")
+    out.push("# archive-sha256: ${m.archive_sha256}\n")
+    out.push("# entries: ${m.entries.len()}\n")
+    out.push("# total-bytes: ${m.total_bytes}\n")
+    for e in m.entries {
+        let mode_s = format_octal_mode(e.mode)
+        let esc_path = escape_manifest_field(e.path)
+        match e.kind {
+            EntryKind.File => {
+                out.push("F\t$mode_s\t${e.size}\t${e.sha256}\t$esc_path\n")
+            }
+            EntryKind.Dir => {
+                out.push("D\t$mode_s\t0\t-\t$esc_path\n")
+            }
+            EntryKind.Symlink => {
+                let esc_link = escape_manifest_field(e.link_target)
+                out.push("L\t0777\t0\t$esc_link\t$esc_path\n")
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_manifest(text: str) -> Manifest fails { BlootError } {
+    let lines = text.lines()
+    let saw_version = false
+    let cipher = ""
+    let archive_name = ""
+    let archive_size: Option<u64> = .None
+    let archive_sha256 = ""
+    let declared_entries: Option<u64> = .None
+    let declared_total: Option<u64> = .None
+    let entries: Vec<ManifestEntry> = []
+    let seen_paths = Set.new<str>()
+    let computed_total: u64 = 0u64
+
+    for idx in 0..lines.len() {
+        let line_no = idx + 1u64
+        let raw = lines[idx]
+        let line = if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("#") {
+            if line == "# bloot-manifest v1" {
+                saw_version = true
+            } else if line.starts_with("# cipher: ") {
+                cipher = line[10..line.len()].clone()
+            } else if line.starts_with("# archive: ") {
+                archive_name = line[11..line.len()].clone()
+            } else if line.starts_with("# archive-size: ") {
+                let num_s = line[16..line.len()]
+                let parsed = std.num.parse_u64(num_s) catch {
+                    std.Malformed { .. } => fail BlootError.ManifestInvalid { line: line_no, detail: "invalid archive-size" }
+                    std.Overflow => fail BlootError.ManifestInvalid { line: line_no, detail: "archive-size overflow" }
+                }
+                archive_size = .Some(parsed)
+            } else if line.starts_with("# archive-sha256: ") {
+                let h = line[18..line.len()].clone()
+                if !is_valid_sha256_hex(h) {
+                    fail BlootError.ManifestInvalid { line: line_no, detail: "invalid archive-sha256 hex" }
+                }
+                archive_sha256 = h
+            } else if line.starts_with("# entries: ") {
+                let num_s = line[11..line.len()]
+                let parsed = std.num.parse_u64(num_s) catch {
+                    std.Malformed { .. } => fail BlootError.ManifestInvalid { line: line_no, detail: "invalid entries count" }
+                    std.Overflow => fail BlootError.ManifestInvalid { line: line_no, detail: "entries count overflow" }
+                }
+                declared_entries = .Some(parsed)
+            } else if line.starts_with("# total-bytes: ") {
+                let num_s = line[15..line.len()]
+                let parsed = std.num.parse_u64(num_s) catch {
+                    std.Malformed { .. } => fail BlootError.ManifestInvalid { line: line_no, detail: "invalid total-bytes" }
+                    std.Overflow => fail BlootError.ManifestInvalid { line: line_no, detail: "total-bytes overflow" }
+                }
+                declared_total = .Some(parsed)
+            } else {
+                fail BlootError.ManifestInvalid { line: line_no, detail: "unrecognized header comment" }
+            }
+            continue
+        }
+
+        let cols = line.split("\t")
+        if cols.len() != 5u64 {
+            fail BlootError.ManifestInvalid { line: line_no, detail: "expected 5 tab-separated columns" }
+        }
+        let kind_s = cols[0]
+        let mode = parse_octal_mode(cols[1], line_no)?
+        let size = std.num.parse_u64(cols[2]) catch {
+            std.Malformed { .. } => fail BlootError.ManifestInvalid { line: line_no, detail: "invalid entry size" }
+            std.Overflow => fail BlootError.ManifestInvalid { line: line_no, detail: "entry size overflow" }
+        }
+        let field4 = cols[3]
+        let path = unescape_manifest_field(cols[4], line_no)?
+        validate_rel_path(path) catch {
+            _ => fail BlootError.ManifestInvalid { line: line_no, detail: "unsafe entry path '$path'" }
+        }
+        if !seen_paths.insert(path.clone()) {
+            fail BlootError.ManifestInvalid { line: line_no, detail: "duplicate entry path '$path'" }
+        }
+
+        match kind_s {
+            "F" => {
+                if !is_valid_sha256_hex(field4) {
+                    fail BlootError.ManifestInvalid { line: line_no, detail: "invalid file sha256 hex" }
+                }
+                computed_total += size
+                entries.push(ManifestEntry {
+                    kind: EntryKind.File
+                    mode: mode
+                    size: size
+                    sha256: field4.clone()
+                    link_target: ""
+                    path: path
+                })
+            }
+            "D" => {
+                if size != 0u64 || field4 != "-" {
+                    fail BlootError.ManifestInvalid { line: line_no, detail: "directory line must have size 0 and '-' hash" }
+                }
+                entries.push(ManifestEntry {
+                    kind: EntryKind.Dir
+                    mode: mode
+                    size: 0u64
+                    sha256: ""
+                    link_target: ""
+                    path: path
+                })
+            }
+            "L" => {
+                if size != 0u64 {
+                    fail BlootError.ManifestInvalid { line: line_no, detail: "symlink line must have size 0" }
+                }
+                let target = unescape_manifest_field(field4, line_no)?
+                validate_symlink_target(path, target) catch {
+                    _ => fail BlootError.ManifestInvalid { line: line_no, detail: "unsafe symlink target '$target'" }
+                }
+                entries.push(ManifestEntry {
+                    kind: EntryKind.Symlink
+                    mode: 0o777u32
+                    size: 0u64
+                    sha256: ""
+                    link_target: target
+                    path: path
+                })
+            }
+            _ => fail BlootError.ManifestInvalid { line: line_no, detail: "unknown entry kind '$kind_s'" }
+        }
+    }
+
+    if !saw_version {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "missing '# bloot-manifest v1' header" }
+    }
+    if cipher.is_empty() || archive_name.is_empty() || archive_sha256.is_empty() {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "missing required archive metadata headers" }
+    }
+    if archive_name.contains("/") || archive_name.contains("\\") || archive_name == "." || archive_name == ".." {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "invalid archive filename '$archive_name'" }
+    }
+    let .Some(arc_sz) = archive_size else {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "missing archive-size header" }
+    }
+    if declared_entries is .Some(dec_n) {
+        if dec_n != entries.len() {
+            fail BlootError.ManifestInvalid { line: 1u64, detail: "entries header ($dec_n) does not match actual count (${entries.len()})" }
+        }
+    } else {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "missing entries header" }
+    }
+    if declared_total is .Some(dec_b) {
+        if dec_b != computed_total {
+            fail BlootError.ManifestInvalid { line: 1u64, detail: "total-bytes header ($dec_b) does not match sum ($computed_total)" }
+        }
+    } else {
+        fail BlootError.ManifestInvalid { line: 1u64, detail: "missing total-bytes header" }
+    }
+
+    Manifest {
+        version: 1u32
+        cipher: cipher
+        archive_name: archive_name
+        archive_size: arc_sz
+        archive_sha256: archive_sha256
+        total_bytes: computed_total
+        entries: entries
+    }
+}
+
+pub fn manifest_tar_cap(m: Manifest) -> u64 {
+    m.total_bytes + m.entries.len() * 4096u64 + 1_048_576u64
+}

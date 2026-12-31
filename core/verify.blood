@@ -1,0 +1,338 @@
+namespace bloot_core
+
+pub struct VerifyOptions {
+    pub backup_dir: str
+    pub secret: str
+    pub work_dir: str = ""
+    pub drop_cache: bool = true
+    pub max_uncompressed_bytes: u64 = 0u64
+}
+
+@derive(Eq, Show)
+pub struct VerifyReport {
+    pub archive_path: str
+    pub manifest_path: str
+    pub verified_files: u64
+    pub verified_dirs: u64
+    pub verified_symlinks: u64
+    pub total_bytes: u64
+    pub archive_sha256: str
+}
+
+priv fn effective_decode_cap(manifest_cap: u64, explicit_cap: u64) -> u64 {
+    if explicit_cap > 0u64 && explicit_cap < manifest_cap {
+        explicit_cap
+    } else {
+        manifest_cap
+    }
+}
+
+priv fn drain_verify_reader(
+    mut reader: tar.Reader,
+    expected: Map<str, ManifestEntry>,
+    mut seen: Set<str>,
+    mut active_entry: Option<ManifestEntry>,
+    mut active_hasher: std.crypto.Sha256,
+    mut active_bytes: u64,
+    mut verified_files: u64,
+    mut verified_dirs: u64,
+    mut verified_symlinks: u64,
+    mut total_bytes: u64,
+) -> bool fails { BlootError } {
+    loop {
+        let step = reader.next() catch {
+            e => fail BlootError.Tar { err: e }
+        }
+        match step {
+            tar.Step.NeedMore => return false
+            tar.Step.End => return true
+            tar.Step.Entry { header } => {
+                validate_rel_path(header.path)?
+                if header.kind == tar.Kind.Hardlink {
+                    fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                }
+                let .Some(me) = expected.lookup(header.path) else {
+                    fail BlootError.UnexpectedEntry { path: header.path }
+                }
+                if !seen.insert(header.path.clone()) {
+                    fail BlootError.ManifestMismatch { path: header.path, detail: "duplicate archive entry" }
+                }
+                let clean_mode = sanitize_mode(header.mode)
+                match header.kind {
+                    tar.Kind.Directory => {
+                        if me.kind != EntryKind.Dir {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-directory entry" }
+                        }
+                        if clean_mode != sanitize_mode(me.mode) {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "directory mode mismatch" }
+                        }
+                        verified_dirs += 1u64
+                        active_entry = .None
+                    }
+                    tar.Kind.Symlink => {
+                        validate_symlink_target(header.path, header.link)?
+                        if me.kind != EntryKind.Symlink {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-symlink entry" }
+                        }
+                        if header.link != me.link_target {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "symlink target mismatch" }
+                        }
+                        verified_symlinks += 1u64
+                        active_entry = .None
+                    }
+                    tar.Kind.Regular => {
+                        if me.kind != EntryKind.File {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-file entry" }
+                        }
+                        if clean_mode != sanitize_mode(me.mode) {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "file mode mismatch" }
+                        }
+                        if header.size != me.size {
+                            fail BlootError.ManifestMismatch { path: header.path, detail: "file size header mismatch" }
+                        }
+                        active_hasher.reset()
+                        active_bytes = 0u64
+                        active_entry = .Some(me)
+                    }
+                    tar.Kind.Hardlink => {
+                        fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                    }
+                }
+            }
+            tar.Step.Data { at, len } => {
+                if active_entry.is_some() {
+                    let slice = reader.buffer()[at..at + len]
+                    active_hasher.update(slice)
+                    active_bytes += len
+                }
+            }
+            tar.Step.EntryEnd => {
+                if active_entry is .Some(me) {
+                    if active_bytes != me.size {
+                        fail BlootError.ManifestMismatch { path: me.path.clone(), detail: "file byte count mismatch" }
+                    }
+                    let digest = active_hasher.finish()
+                    let hex = std.enc.hex_32(digest)
+                    active_hasher.reset()
+                    if hex != me.sha256 {
+                        fail BlootError.ManifestMismatch { path: me.path.clone(), detail: "file sha256 mismatch" }
+                    }
+                    verified_files += 1u64
+                    total_bytes += active_bytes
+                    active_entry = .None
+                }
+            }
+        }
+    }
+}
+
+pub fn verify_tar_zst_against_manifest(
+    tar_zst_path: str,
+    manifest: Manifest,
+    max_uncompressed_bytes: u64,
+) -> VerifyReport needs { std.sys.Fs } fails { BlootError } {
+    let expected = Map.new<str, ManifestEntry>()
+    for me in manifest.entries {
+        expected.insert(me.path.clone(), me.clone())
+    }
+    let seen = Set.new<str>()
+
+    let cap = effective_decode_cap(manifest_tar_cap(manifest), max_uncompressed_bytes)
+    let dec_opts = std.compress.zstd.DecodeOptions {
+        max_out: cap
+        max_window: 8_388_608u64
+        reject_large_window: true
+    }
+    let dec = std.compress.zstd.Decoder.with_options(dec_opts)
+    let reader = tar.Reader.with_options(tar.Options.extract())
+    let in_fd = std.sys.Fs.open(tar_zst_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let plain_buf: Vec<u8> = []
+    let active_entry: Option<ManifestEntry> = .None
+    let active_hasher = std.crypto.Sha256.new()
+    let active_bytes: u64 = 0u64
+    let verified_files: u64 = 0u64
+    let verified_dirs: u64 = 0u64
+    let verified_symlinks: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let total_decoded: u64 = 0u64
+    let finished = false
+    let op_err: Option<BlootError> = .None
+
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        plain_buf.clear()
+        dec.push(chunk.view_of(), mut plain_buf) catch {
+            e => {
+                if e == std.compress.zstd.Error.OutputTooLarge {
+                    op_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+                } else {
+                    op_err = .Some(BlootError.ZstdDecode { err: e })
+                }
+                break
+            }
+        }
+        if !plain_buf.is_empty() {
+            total_decoded += plain_buf.len()
+            if total_decoded > cap {
+                op_err = .Some(BlootError.DecompressionBomb { limit: cap, seen: total_decoded })
+                break
+            }
+            reader.push(plain_buf.view_of())
+            if finished {
+                reader.expect_end() catch {
+                    _ => {
+                        op_err = .Some(BlootError.TrailingData { path: tar_zst_path.clone() })
+                        break
+                    }
+                }
+            } else {
+                let done = drain_verify_reader(
+                    mut reader,
+                    expected,
+                    mut seen,
+                    mut active_entry,
+                    mut active_hasher,
+                    mut active_bytes,
+                    mut verified_files,
+                    mut verified_dirs,
+                    mut verified_symlinks,
+                    mut total_bytes,
+                ) catch {
+                    e => {
+                        op_err = .Some(e)
+                        break
+                    }
+                }
+                if done {
+                    finished = true
+                }
+            }
+        }
+    }
+
+    close_fd_or_fail(move in_fd, move op_err)?
+
+    plain_buf.clear()
+    let _ = std.compress.zstd.Decoder.finish(move dec, mut plain_buf) catch {
+        e => {
+            if e == std.compress.zstd.Error.OutputTooLarge {
+                fail BlootError.DecompressionBomb { limit: cap, seen: total_decoded }
+            }
+            fail BlootError.ZstdDecode { err: e }
+        }
+    }
+    if !plain_buf.is_empty() {
+        total_decoded += plain_buf.len()
+        if total_decoded > cap {
+            fail BlootError.DecompressionBomb { limit: cap, seen: total_decoded }
+        }
+        reader.push(plain_buf.view_of())
+    }
+    reader.finish()
+    if !finished {
+        finished = drain_verify_reader(
+            mut reader,
+            expected,
+            mut seen,
+            mut active_entry,
+            mut active_hasher,
+            mut active_bytes,
+            mut verified_files,
+            mut verified_dirs,
+            mut verified_symlinks,
+            mut total_bytes,
+        )?
+    }
+    if !finished {
+        fail BlootError.Tar { err: tar.Error.Truncated { at: reader.offset() } }
+    }
+    reader.expect_end() catch {
+        _ => fail BlootError.TrailingData { path: tar_zst_path.clone() }
+    }
+
+    for me in manifest.entries {
+        if !seen.contains(me.path) {
+            fail BlootError.MissingEntry { path: me.path.clone() }
+        }
+    }
+
+    VerifyReport {
+        archive_path: tar_zst_path.clone()
+        manifest_path: ""
+        verified_files: verified_files
+        verified_dirs: verified_dirs
+        verified_symlinks: verified_symlinks
+        total_bytes: total_bytes
+        archive_sha256: manifest.archive_sha256.clone()
+    }
+}
+
+pub fn run_verify(opts: VerifyOptions) -> VerifyReport needs { std.sys.Fs, CryptoCodec } fails { BlootError } {
+    if opts.secret.is_empty() {
+        fail BlootError.EmptyPassphrase
+    }
+    let man_path = std.path.join(opts.backup_dir, "manifest.txt")
+    let man_text = std.sys.Fs.read_text(man_path) catch {
+        std.sys.IoError { kind, path: ep } => fail BlootError.Io { err: std.sys.IoError { kind: kind, path: ep } }
+        std.Malformed { at } => fail BlootError.Utf8 { err: std.Malformed { at: at } }
+    }
+    let manifest = parse_manifest(man_text)?
+    let arc_path = std.path.join(opts.backup_dir, manifest.archive_name)
+    let arc_exists = std.sys.Fs.exists(arc_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    if !arc_exists {
+        fail BlootError.MissingArchive { dir: opts.backup_dir.clone() }
+    }
+
+    if opts.drop_cache {
+        let adv_fd = std.sys.Fs.open(arc_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+            e => fail BlootError.Io { err: e }
+        }
+        let adv_res = try std.sys.advise_file(adv_fd.borrow(), 0u64, 0u64, std.sys.AccessAdvice.DontNeed)
+        let _ = adv_res
+        std.sys.Fs.close(move adv_fd) catch {
+            e => fail BlootError.Io { err: e }
+        }
+    }
+
+    let (actual_sha, actual_size) = sha256_file_hex(arc_path)?
+    if actual_size != manifest.archive_size {
+        fail BlootError.ArchiveSizeMismatch { expected: manifest.archive_size, actual: actual_size }
+    }
+    if actual_sha != manifest.archive_sha256 {
+        fail BlootError.ArchiveChecksumMismatch { expected: manifest.archive_sha256.clone(), actual: actual_sha }
+    }
+
+    let work_base = if opts.work_dir.is_empty() { opts.backup_dir.clone() } else { opts.work_dir.clone() }
+    std.sys.Fs.make_dir_all(work_base) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let dec_tmp = std.path.join(work_base, ".bloot-verify.tar.zst.tmp")
+    defer remove_quiet(dec_tmp)
+
+    CryptoCodec.decrypt_file(arc_path, dec_tmp, opts.secret)?
+    let report = verify_tar_zst_against_manifest(dec_tmp, manifest, opts.max_uncompressed_bytes)?
+    VerifyReport {
+        archive_path: arc_path
+        manifest_path: man_path
+        verified_files: report.verified_files
+        verified_dirs: report.verified_dirs
+        verified_symlinks: report.verified_symlinks
+        total_bytes: report.total_bytes
+        archive_sha256: report.archive_sha256
+    }
+}

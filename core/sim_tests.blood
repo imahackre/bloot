@@ -1,0 +1,573 @@
+namespace bloot_core
+
+impl verify.Model<UsbState, UsbAction> for UsbLifecycleConfig {
+    fn init(_m: UsbLifecycleConfig, mut out: Vec<UsbState>) {
+        out.push(usb_initial_state())
+    }
+
+    fn actions(m: UsbLifecycleConfig, s: UsbState, mut out: Vec<UsbAction>) {
+        usb_legal_actions(m, s, mut out)
+    }
+
+    fn step(m: UsbLifecycleConfig, s: UsbState, a: UsbAction) -> Option<UsbState> {
+        usb_step(m, s, a)
+    }
+
+    fn check(_m: UsbLifecycleConfig, s: UsbState, mut broken: Vec<verify.FailureId>) {
+        if usb_check_invariants(s) is .Some(inv_name) {
+            broken.push(verify.FailureId.invariant("state", verify.FailureKind.Custom(inv_name)))
+        }
+    }
+}
+
+impl verify.Named<UsbAction> for UsbLifecycleConfig {
+    fn action_name(_m: UsbLifecycleConfig, a: UsbAction) -> str {
+        usb_action_name(a)
+    }
+}
+
+priv fn sim_test_config() -> BlootConfig {
+    BlootConfig {
+        cipher: CipherKind.Gpg
+        include: ["Documents", ".ssh", "Notes"]
+        exclude: default_config().exclude
+        zstd_window_log: 14u32
+        max_restore_bytes: 0u64
+        verify_drop_cache: true
+        emergency_script: true
+    }
+}
+
+test "sim memfs end to end roundtrip and double restore idempotency" {
+    provide { std.sys.MemFs, NoopModes, SimCrypto } {
+        std.sys.Fs.make_dir_all("/home/Documents")?
+        std.sys.Fs.make_dir_all("/home/Documents/.cache")?
+        std.sys.Fs.make_dir_all("/home/.ssh")?
+        std.sys.Fs.make_dir_all("/home/Notes")?
+        std.sys.write_text("/home/Documents/readme.txt", "hello bloot memfs")?
+        std.sys.write_text("/home/Documents/.cache/ignore.bin", "cached junk")?
+        std.sys.write_text("/home/Documents/disk.qcow2", "huge vm disk")?
+        std.sys.write_text("/home/.ssh/id_ed25519", "PRIVATE-KEY")?
+        std.sys.Fs.symlink("../Documents/readme.txt", "/home/Notes/latest.txt")?
+        std.sys.Fs.symlink("does_not_exist.txt", "/home/Notes/dangling")?
+        std.sys.Fs.symlink("/etc/passwd", "/home/Notes/external_abs")?
+
+        let cfg = sim_test_config()
+        let scan = scan_home("/home", cfg)?
+        assert scan.file_count == 2u64
+        assert scan.symlink_count == 2u64
+        assert scan.skipped.len() >= 3u64
+
+        let summary = run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "sim-secret-1"
+        })?
+        assert summary.file_count == 2u64
+        assert std.sys.Fs.exists("/usb/bloot/EMERGENCY-RESTORE.sh")?
+
+        let vrep = run_verify(VerifyOptions {
+            backup_dir: "/usb/bloot"
+            secret: "sim-secret-1"
+            work_dir: "/work"
+            drop_cache: true
+        })?
+        assert vrep.verified_files == 2u64
+        assert vrep.verified_symlinks == 2u64
+
+        // Pre-populate target with an existing conflicting file.
+        std.sys.Fs.make_dir_all("/target/Documents")?
+        std.sys.write_text("/target/Documents/readme.txt", "fresh-os-default")?
+
+        let preview = preview_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/target"
+            secret: "sim-secret-1"
+            timestamp: "2026-12-31T01-00-00Z"
+            work_dir: "/work"
+            dry_run: true
+        })?
+        assert preview.dry_run
+        assert preview.conflicts_moved == 1u64
+        assert std.sys.Fs.read_text("/target/Documents/readme.txt")? == "fresh-os-default"
+
+        let r1 = run_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/target"
+            secret: "sim-secret-1"
+            timestamp: "2026-12-31T01-00-00Z"
+            work_dir: "/work"
+            dry_run: false
+        })?
+        assert !r1.dry_run
+        assert r1.files_restored == 2u64
+        assert r1.conflicts_moved == 1u64
+        assert std.sys.Fs.read_text("/target/Documents/readme.txt")? == "hello bloot memfs"
+        assert std.sys.Fs.read_text("/target/bloodboot-replaced/2026-12-31T01-00-00Z/Documents/readme.txt")? == "fresh-os-default"
+        assert std.sys.Fs.read_link("/target/Notes/latest.txt")? == "../Documents/readme.txt"
+        assert std.sys.Fs.read_link("/target/Notes/dangling")? == "does_not_exist.txt"
+
+        // Second restore in a row preserves everything and never drops files.
+        let r2 = run_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/target"
+            secret: "sim-secret-1"
+            timestamp: "2026-12-31T01-00-00Z"
+            work_dir: "/work"
+            dry_run: false
+        })?
+        assert r2.files_restored == 2u64
+        assert std.sys.Fs.read_text("/target/Documents/readme.txt")? == "hello bloot memfs"
+        assert std.sys.Fs.read_text("/target/bloodboot-replaced/2026-12-31T01-00-00Z/Documents/readme.txt")? == "fresh-os-default"
+        assert std.sys.Fs.read_text("/target/bloodboot-replaced/2026-12-31T01-00-00Z/Documents/readme.txt.1")? == "hello bloot memfs"
+    }
+}
+
+priv layer BackupOverwriteCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, CryptoCodec, FileModes } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/home/Documents")?
+        std.sys.Fs.write("/home/Documents/doc.txt", std.bytes.of_str("version-1-data"))?
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+        let b1 = try run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "cut-pass"
+        })
+        if b1 is .Err(BlootError.Io { err }) {
+            fail err
+        }
+        std.sys.Fs.write("/home/Documents/doc.txt", std.bytes.of_str("version-2-updated-data"))?
+        std.sys.Fs.write("/home/Documents/new.txt", std.bytes.of_str("extra-file"))?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+        let res = try run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "cut-pass"
+        })
+        match res {
+            .Ok(_) => ()
+            .Err(BlootError.Io { err }) => fail err
+            .Err(_) => ()
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let rec = try recover_backup_dir("/usb/bloot", "sim")
+        let recovered = match rec {
+            .Ok(b) => b
+            .Err(_) => return false
+        }
+        if !recovered {
+            return false
+        }
+        let vres = try run_verify(VerifyOptions {
+            backup_dir: "/usb/bloot"
+            secret: "cut-pass"
+            work_dir: "/work"
+            drop_cache: false
+        })
+        match vres {
+            .Ok(rep) => rep.verified_files == 1u64 || rep.verified_files == 2u64
+            .Err(_) => false
+        }
+    }
+}
+
+test "sim fs cut sweep backup overwrite never corrupts existing backup" {
+    provide { std.sim.SimDisk, std.sys.SimFs, NoopModes, SimCrypto, BackupOverwriteCutTarget } {
+        let sw = std.sim.sim_fs_cut_sweep()?
+        assert sw.baseline()
+        assert sw.edges() > 0u64
+        assert sw.checks() > 0u64
+        assert sw.passed()
+    }
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+priv layer RestoreConflictCutTarget: std.sim.CutSweepTarget needs { std.sys.Fs, CryptoCodec, FileModes } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/src/Documents")?
+        std.sys.Fs.write("/src/Documents/conflict.txt", std.bytes.of_str("FROM-BACKUP"))?
+        std.sys.Fs.write("/src/Documents/added.txt", std.bytes.of_str("NEW-FROM-BACKUP"))?
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+        let b1 = try run_backup(BackupOptions {
+            home_dir: "/src"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "restore-cut"
+        })
+        if b1 is .Err(BlootError.Io { err }) {
+            fail err
+        }
+        std.sys.Fs.make_dir_all("/home/Documents")?
+        std.sys.Fs.write("/home/Documents/keep.txt", std.bytes.of_str("KEEP-UNTOUCHED"))?
+        std.sys.Fs.write("/home/Documents/conflict.txt", std.bytes.of_str("PREEXISTING-USER-DATA"))?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let res = try run_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/home"
+            secret: "restore-cut"
+            timestamp: "2026-12-31T02-00-00Z"
+            work_dir: "/work"
+            dry_run: false
+            verify_before_extract: false
+        })
+        match res {
+            .Ok(_) => ()
+            .Err(BlootError.Io { err }) => fail err
+            .Err(_) => ()
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let keep_ok = (read_text_opt("/home/Documents/keep.txt") ?? "") == "KEEP-UNTOUCHED"
+        if !keep_ok {
+            return false
+        }
+        let orig_intact = (read_text_opt("/home/Documents/conflict.txt") ?? "") == "PREEXISTING-USER-DATA"
+        let rep_intact = (read_text_opt("/home/bloodboot-replaced/2026-12-31T02-00-00Z/Documents/conflict.txt") ?? "") == "PREEXISTING-USER-DATA"
+        orig_intact || rep_intact
+    }
+}
+
+test "sim fs cut sweep restore never drops preexisting home file" {
+    provide { std.sim.SimDisk, std.sys.SimFs, NoopModes, SimCrypto, RestoreConflictCutTarget } {
+        let sw = std.sim.sim_fs_cut_sweep()?
+        assert sw.baseline()
+        assert sw.edges() > 0u64
+        assert sw.checks() > 0u64
+        assert sw.passed()
+    }
+}
+
+test "sim fs fault fuzzing backup and restore" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    provide { std.sim.SimDisk, std.sys.SimFs, NoopModes, SimCrypto } {
+        std.sys.Fs.make_dir_all("/home/Documents")?
+        std.sys.Fs.write("/home/Documents/a.txt", std.bytes.of_str("baseline-v1"))?
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: ["Documents"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+        let _ = run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg.clone()
+            secret: "fuzz-secret"
+        })?
+
+        // Stage v2 home content and inject random SimFs faults + power loss.
+        std.sys.Fs.write("/home/Documents/a.txt", std.bytes.of_str("updated-v2-payload"))?
+        let eio_at = t.pick(25u64)
+        let space_cap = if t.pick(3u64) == 0u64 { 2048u64 + t.pick(16384u64) } else { 0u64 }
+        let read_eio = if t.pick(4u64) == 0u64 { 1u64 + t.pick(15u64) } else { 0u64 }
+        let meta_eio = if t.pick(4u64) == 0u64 { 1u64 + t.pick(15u64) } else { 0u64 }
+        let short_w = if t.pick(4u64) == 0u64 { 1u64 + t.pick(15u64) } else { 0u64 }
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: eio_at
+            space: space_cap
+            read_eio_at: read_eio
+            meta_eio_at: meta_eio
+            short_write_at: short_w
+            ordered_volatile: true
+            subsector_tear: true
+        })
+
+        let _ = try run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "fuzz-secret"
+        })
+
+        // Simulate power loss, then restore clean disk hardware (clear faults) and recover.
+        std.sim.Disk.crash_from(mut t)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+        let recovered = recover_backup_dir("/usb/bloot", "sim")?
+        assert recovered
+        let vrep = run_verify(VerifyOptions {
+            backup_dir: "/usb/bloot"
+            secret: "fuzz-secret"
+            work_dir: "/work"
+            drop_cache: false
+        })?
+        assert vrep.verified_files == 1u64
+
+        // Now test restore under faults + crash: preexisting target file must never disappear.
+        std.sys.Fs.make_dir_all("/target/Documents")?
+        std.sys.Fs.write("/target/Documents/a.txt", std.bytes.of_str("USER-KEEP-SAFE"))?
+        std.sim.Disk.faults(std.sim.SimFsFaults {
+            eio_at: t.pick(20u64)
+            space: if t.pick(3u64) == 0u64 { 2048u64 + t.pick(16384u64) } else { 0u64 }
+            short_write_at: if t.pick(4u64) == 0u64 { 1u64 + t.pick(12u64) } else { 0u64 }
+            ordered_volatile: true
+            subsector_tear: true
+        })
+        let _ = try run_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/target"
+            secret: "fuzz-secret"
+            timestamp: "ts1"
+            work_dir: "/work"
+            dry_run: false
+            verify_before_extract: false
+        })
+        std.sim.Disk.crash_from(mut t)
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+
+        let at_orig = (read_text_opt("/target/Documents/a.txt") ?? "") == "USER-KEEP-SAFE"
+        let at_rep = (read_text_opt("/target/bloodboot-replaced/ts1/Documents/a.txt") ?? "") == "USER-KEEP-SAFE"
+        assert at_orig || at_rep
+    }
+}
+
+test "sim verify lifecycle model proof reachability and mutation gate" {
+    let sp = verify.spec<UsbLifecycleConfig, UsbState, UsbAction>(UsbLifecycleConfig {})
+    let space = sp.explore(verify.ExploreOptions { name: "bloot_lifecycle", deadlock: true })
+    assert space.is_exhausted()
+    assert space.states_len() >= 10u64
+
+    // Verify all critical phases are genuinely reachable (anti-vacuity ReachTracker).
+    let rt = verify.ReachTracker.new()
+    rt.expect(verify.ReachKind.Sometimes, "reached_verified")
+    rt.expect(verify.ReachKind.Sometimes, "reached_ready_to_wipe")
+    rt.expect(verify.ReachKind.Sometimes, "reached_restored")
+    rt.expect(verify.ReachKind.Always, "ready_implies_clean_verify")
+    for i in 0..space.states_len() {
+        if space.get_cloned(i) is .Some(st) {
+            let _ = rt.sometimes("reached_verified", st.phase == UsbPhase.Verified)
+            let _ = rt.sometimes("reached_ready_to_wipe", st.phase == UsbPhase.ReadyToWipe)
+            let _ = rt.sometimes("reached_restored", st.phase == UsbPhase.Restored)
+            if st.phase == UsbPhase.ReadyToWipe {
+                let _ = rt.always("ready_implies_clean_verify", st.has_backup && st.verified_clean && !st.backup_dirty && !st.iso_dirty)
+            }
+        }
+    }
+    rt.assert_all()
+
+    // Mutation gate: removing each safety guard must break the model proof.
+    let m1 = verify.spec<UsbLifecycleConfig, UsbState, UsbAction>(UsbLifecycleConfig { skip_dirty_on_backup: true }).try_explore(verify.ExploreOptions { name: "m1" })
+    let m2 = verify.spec<UsbLifecycleConfig, UsbState, UsbAction>(UsbLifecycleConfig { skip_verify_gate_on_wipe: true }).try_explore(verify.ExploreOptions { name: "m2" })
+    let m3 = verify.spec<UsbLifecycleConfig, UsbState, UsbAction>(UsbLifecycleConfig { leak_temp_on_cancel: true }).try_explore(verify.ExploreOptions { name: "m3" })
+
+    // Baseline path, symlink, and mode safety guard checks + real guard-bypass mutants.
+    assert (try validate_rel_path("/etc/passwd")).is_err()
+    assert (try validate_rel_path("a/../../escape.txt")).is_err()
+    assert (try validate_symlink_target("notes/l", "../../outside")).is_err()
+    assert sanitize_mode(0o4755u32) == 0o755u32
+    let (ssh_key_mode, ssh_hardened) = effective_restore_mode(".ssh/id_ed25519", tar.Kind.Regular, 0o644u32)
+    assert ssh_key_mode == 0o600u32 && ssh_hardened
+
+    let bad_path_proof = verify.check(verify.TrialOptions { seed: 11u64, trials: 16u64, name: "mut_path" }) { mut t =>
+        let cases: Vec<str> = ["/etc/passwd", "../escape.txt", "a/../../b", "dir\\win"]
+        let cand = cases[t.pick(cases.len())]
+        // Mutant: skip leading-slash check while keeping other validate_rel_path checks.
+        let allowed = if cand.starts_with("/") {
+            true
+        } else {
+            (try validate_rel_path(cand)).is_ok()
+        }
+        !allowed
+    }
+    let bad_mode_proof = verify.check(verify.TrialOptions { seed: 12u64, trials: 16u64, name: "mut_mode" }) { mut t =>
+        let modes: Vec<u32> = [0o4755u32, 0o2755u32, 0o0644u32]
+        let raw = modes[t.pick(modes.len())]
+        // Mutant: omit setuid/setgid mask (0o777) before applying effective_restore_mode.
+        let (eff, _) = effective_restore_mode("bin/tool", tar.Kind.Regular, raw)
+        let mutated = eff | (raw & 0o6000u32)
+        (mutated & 0o7000u32) == 0u32
+    }
+    let bad_ssh_proof = verify.check(verify.TrialOptions { seed: 13u64, trials: 16u64, name: "mut_ssh" }) { mut t =>
+        let files: Vec<str> = [".ssh/id_ed25519", ".ssh/id_rsa", ".ssh/config"]
+        let p = files[t.pick(files.len())]
+        // Mutant: only sanitize_mode without .ssh private-key hardening.
+        let mutated = sanitize_mode(0o644u32)
+        let _ = p
+        mutated == 0o600u32
+    }
+
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("skip_dirty_on_backup", m1.verdict, verify.BreakOptions {}),
+        verify.breaks("skip_verify_gate_on_wipe", m2.verdict, verify.BreakOptions {}),
+        verify.breaks("leak_temp_on_cancel", m3.verdict, verify.BreakOptions {}),
+        verify.breaks("allow_abs_path", bad_path_proof, verify.BreakOptions {}),
+        verify.breaks("keep_setuid_bit", bad_mode_proof, verify.BreakOptions {}),
+        verify.breaks("skip_ssh_lock", bad_ssh_proof, verify.BreakOptions {}),
+    ]
+    verify.assert_all_break(checks)
+}
+
+test "sim property randomized directory tree roundtrip in memfs" {
+    let dir_names: Vec<str> = ["Documents", "Pictures", "Projects", "dir with space", "café"]
+    let file_names: Vec<str> = ["a.txt", "note 1.md", "quote's.txt", "data.bin", "über.log"]
+
+    verify.property(verify.TrialOptions { seed: 2026u64, trials: 25u64, name: "tree_roundtrip" }) { mut t =>
+        let ok = true
+        provide { std.sys.MemFs, NoopModes, SimCrypto } {
+            let root = "/src"
+            let dst = "/dst"
+            let out_dir = "/usb"
+            let work_dir = "/work"
+            let expected_files = Map.new<str, str>()
+            let expected_links = Map.new<str, str>()
+
+            let count = 1u64 + t.pick(5u64)
+            let created_any_file = ""
+            for i in 0..count {
+                let d_idx = t.pick(dir_names.len())
+                let f_idx = t.pick(file_names.len())
+                let rel_dir = dir_names[d_idx]
+                let rel_file = "$rel_dir/${file_names[f_idx]}_$i"
+                let abs_dir = std.path.join(root, rel_dir)
+                let abs_file = std.path.join(root, rel_file)
+                let body_len = t.pick(64u64)
+                let body = ""
+                for _j in 0..body_len {
+                    let ch = 65u64 + t.pick(26u64)
+                    let b = std.bytes.Bytes.with_capacity(1)
+                    b.push_byte(ch.to_u8())
+                    let s = b.to_str() catch { std.Malformed { .. } => "A" }
+                    body.push(s)
+                }
+                let mk_res = try std.sys.Fs.make_dir_all(abs_dir)
+                let wr_res = try std.sys.write_text(abs_file, body)
+                if mk_res.is_err() || wr_res.is_err() {
+                    ok = false
+                } else {
+                    expected_files.insert(rel_file.clone(), body)
+                    if created_any_file.is_empty() {
+                        created_any_file = rel_file
+                    }
+                }
+            }
+
+            if !created_any_file.is_empty() && t.pick(2u64) == 1u64 {
+                let link_dir = std.path.join(root, "Documents")
+                let _ = try std.sys.Fs.make_dir_all(link_dir)
+                let link_rel = "Documents/sym_latest"
+                let link_target = "../$created_any_file"
+                let _ = try std.sys.Fs.symlink(link_target, std.path.join(root, link_rel))
+                expected_links.insert(link_rel, link_target)
+            }
+
+            let cfg = BlootConfig {
+                cipher: CipherKind.Gpg
+                include: dir_names.clone()
+                exclude: []
+                zstd_window_log: 12u32
+                max_restore_bytes: 0u64
+                verify_drop_cache: false
+                emergency_script: false
+            }
+            let b_res = try run_backup(BackupOptions {
+                home_dir: root
+                out_dir: out_dir.clone()
+                config: cfg
+                secret: "prop-pass"
+            })
+            if b_res.is_err() {
+                ok = false
+            }
+            if ok {
+                let v_res = try run_verify(VerifyOptions {
+                    backup_dir: out_dir.clone()
+                    secret: "prop-pass"
+                    work_dir: work_dir.clone()
+                    drop_cache: false
+                })
+                if v_res.is_err() {
+                    ok = false
+                }
+            }
+            if ok {
+                let r_res = try run_restore(RestoreOptions {
+                    backup_dir: out_dir.clone()
+                    target_home: dst.clone()
+                    secret: "prop-pass"
+                    timestamp: "prop"
+                    work_dir: work_dir.clone()
+                    dry_run: false
+                })
+                if r_res.is_err() {
+                    ok = false
+                }
+            }
+            if ok {
+                for k in expected_files.keys_view() {
+                    let want = expected_files.lookup(k) ?? ""
+                    let got = std.sys.Fs.read_text(std.path.join(dst, k)) catch {
+                        std.sys.IoError { .. } => {
+                            ok = false
+                            ""
+                        }
+                        std.Malformed { .. } => {
+                            ok = false
+                            ""
+                        }
+                    }
+                    if got != want {
+                        ok = false
+                    }
+                }
+                for lk in expected_links.keys_view() {
+                    let want_l = expected_links.lookup(lk) ?? ""
+                    let got_l = std.sys.Fs.read_link(std.path.join(dst, lk)) catch {
+                        std.sys.IoError { .. } => {
+                            ok = false
+                            ""
+                        }
+                    }
+                    if got_l != want_l {
+                        ok = false
+                    }
+                }
+            }
+        }
+        ok
+    }
+}

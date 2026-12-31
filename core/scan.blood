@@ -1,0 +1,147 @@
+namespace bloot_core
+
+@derive(Eq, Show)
+pub struct ScanEntry {
+    pub rel_path: str
+    pub kind: EntryKind
+    pub mode: u32
+    pub size: u64
+    pub link_target: str
+}
+
+@derive(Eq, Show)
+pub struct ScanSkipped {
+    pub rel_path: str
+    pub reason: str
+}
+
+@derive(Eq, Show)
+pub struct ScanReport {
+    pub root_dir: str
+    pub entries: Vec<ScanEntry>
+    pub skipped: Vec<ScanSkipped>
+    pub file_count: u64
+    pub dir_count: u64
+    pub symlink_count: u64
+    pub total_bytes: u64
+}
+
+pub fn stat_mode_or_default(st: std.sys.Stat) -> u32 {
+    if st.mode != 0u16 {
+        return (st.mode & 0o777u16).to_u64().to_u32()
+    }
+    match st.kind {
+        std.sys.FileKind.Dir => 0o755u32
+        std.sys.FileKind.File => 0o644u32
+        std.sys.FileKind.Symlink => 0o777u32
+        std.sys.FileKind.Other => 0o600u32
+    }
+}
+
+priv fn scan_path(
+    root_dir: str,
+    rel_path: str,
+    exclude: Vec<str>,
+    mut seen: Set<str>,
+    mut report: ScanReport,
+) needs { std.sys.Fs } fails { BlootError } {
+    validate_rel_path(rel_path)?
+    if !seen.insert(rel_path.clone()) {
+        return
+    }
+    if is_excluded(rel_path, exclude) {
+        report.skipped.push(ScanSkipped { rel_path: rel_path.clone(), reason: "excluded" })
+        return
+    }
+    let abs_path = std.path.join(root_dir, rel_path)
+    let st_res = try std.sys.Fs.lstat(abs_path)
+    let st = match st_res {
+        .Ok(s) => s
+        .Err(e) => {
+            if e.kind == std.sys.IoKind.NotFound {
+                report.skipped.push(ScanSkipped { rel_path: rel_path.clone(), reason: "missing" })
+                return
+            }
+            fail BlootError.Io { err: e }
+        }
+    }
+    let mode = stat_mode_or_default(st)
+    match st.kind {
+        std.sys.FileKind.Dir => {
+            report.entries.push(ScanEntry {
+                rel_path: rel_path.clone()
+                kind: EntryKind.Dir
+                mode: mode
+                size: 0u64
+                link_target: ""
+            })
+            report.dir_count += 1u64
+            let children = std.sys.Fs.list(abs_path) catch {
+                e => fail BlootError.Io { err: e }
+            }
+            let names: Vec<str> = []
+            for c in children {
+                names.push(c.name.clone())
+            }
+            names.sort()
+            for name in names {
+                let child_rel = std.path.join(rel_path, name)
+                scan_path(root_dir, child_rel, exclude, mut seen, mut report)?
+            }
+        }
+        std.sys.FileKind.File => {
+            report.entries.push(ScanEntry {
+                rel_path: rel_path.clone()
+                kind: EntryKind.File
+                mode: mode
+                size: st.len
+                link_target: ""
+            })
+            report.file_count += 1u64
+            report.total_bytes += st.len
+        }
+        std.sys.FileKind.Symlink => {
+            let target = std.sys.Fs.read_link(abs_path) catch {
+                e => fail BlootError.Io { err: e }
+            }
+            let check_res = try validate_symlink_target(rel_path, target)
+            if check_res.is_err() {
+                report.skipped.push(ScanSkipped { rel_path: rel_path.clone(), reason: "unsafe external symlink" })
+                return
+            }
+            report.entries.push(ScanEntry {
+                rel_path: rel_path.clone()
+                kind: EntryKind.Symlink
+                mode: 0o777u32
+                size: 0u64
+                link_target: target
+            })
+            report.symlink_count += 1u64
+        }
+        std.sys.FileKind.Other => {
+            report.skipped.push(ScanSkipped { rel_path: rel_path.clone(), reason: "special file" })
+        }
+    }
+}
+
+pub fn scan_home(root_dir: str, cfg: BlootConfig) -> ScanReport needs { std.sys.Fs } fails { BlootError } {
+    let report = ScanReport {
+        root_dir: root_dir.clone()
+        entries: []
+        skipped: []
+        file_count: 0u64
+        dir_count: 0u64
+        symlink_count: 0u64
+        total_bytes: 0u64
+    }
+    let seen = Set.new<str>()
+    let roots: Vec<str> = []
+    for inc in cfg.include {
+        roots.push(inc.clone())
+    }
+    roots.sort()
+    for inc in roots {
+        scan_path(root_dir, inc, cfg.exclude, mut seen, mut report)?
+    }
+    report
+}

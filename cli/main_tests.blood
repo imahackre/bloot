@@ -1,0 +1,112 @@
+namespace bloot
+
+test "usage mentions stage 1 commands" {
+    let u = usage()
+    assert u.contains("bloot 0.1.0-dev (Stage 1)")
+    assert u.contains("bloot scan")
+    assert u.contains("bloot backup")
+    assert u.contains("bloot verify")
+    assert u.contains("bloot restore")
+    assert u.contains("bloot config init")
+}
+
+test "cli arg parsing covers stage 1 commands and errors" {
+    assert parse_cli_args([])? == CliCommand.Help
+    assert parse_cli_args(["--help"])? == CliCommand.Help
+    assert parse_cli_args(["config", "init", "my.toml"])? == CliCommand.ConfigInit { out_path: "my.toml" }
+    assert parse_cli_args(["scan", "--home", "/h", "--config", "/c.toml"])? == CliCommand.Scan {
+        home_dir: "/h"
+        config_path: "/c.toml"
+    }
+    assert parse_cli_args(["backup", "/usb", "--cipher", "age", "--passphrase-env", "MY_KEY"])? == CliCommand.Backup {
+        out_dir: "/usb"
+        home_dir: ""
+        config_path: ""
+        cipher_override: .Some(bloot_core.CipherKind.Age)
+        secret_env: "MY_KEY"
+    }
+    assert parse_cli_args(["verify", "/usb", "--no-drop-cache"])? == CliCommand.Verify {
+        backup_dir: "/usb"
+        cipher: bloot_core.CipherKind.Gpg
+        secret_env: "BLOOT_PASSPHRASE"
+        drop_cache: false
+    }
+    // Restore defaults to dry-run (apply: false) unless --apply is passed.
+    assert parse_cli_args(["restore", "/usb", "--target", "/new"])? == CliCommand.Restore {
+        backup_dir: "/usb"
+        target_home: "/new"
+        cipher: bloot_core.CipherKind.Gpg
+        secret_env: "BLOOT_PASSPHRASE"
+        apply: false
+    }
+    assert parse_cli_args(["restore", "/usb", "--apply"])? == CliCommand.Restore {
+        backup_dir: "/usb"
+        target_home: ""
+        cipher: bloot_core.CipherKind.Gpg
+        secret_env: "BLOOT_PASSPHRASE"
+        apply: true
+    }
+
+    let bad_cmd = try parse_cli_args(["bogus"])
+    assert bad_cmd.is_err()
+    let bad_cipher = try parse_cli_args(["verify", "/usb", "--cipher", "rot13"])
+    assert bad_cipher.is_err()
+    let missing_pos = try parse_cli_args(["backup"])
+    assert missing_pos.is_err()
+}
+
+test "cli end to end in memfs with sim crypto" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed, bloot_core.NoopModes, bloot_core.SimCrypto } {
+        std.sys.Env.Test.set("HOME", "/home/sire")
+        std.sys.Env.Test.set("BLOOT_PASSPHRASE", "cli-test-secret")
+
+        std.sys.Fs.make_dir_all("/home/sire/Documents")?
+        std.sys.write_text("/home/sire/Documents/notes.txt", "stage 1 cli notes")?
+
+        let init_out = execute_with_codec(CliCommand.ConfigInit { out_path: "/home/sire/bloot.toml" }, "/work")?
+        assert init_out.contains("Wrote starter config")
+
+        let scan_out = execute_with_codec(CliCommand.Scan { home_dir: "/home/sire", config_path: "/home/sire/bloot.toml" }, "/work")?
+        assert scan_out.contains("Files: 1")
+
+        let bkp_out = execute_with_codec(CliCommand.Backup {
+            out_dir: "/usb/bloot"
+            home_dir: "/home/sire"
+            config_path: "/home/sire/bloot.toml"
+            cipher_override: .None
+            secret_env: "BLOOT_PASSPHRASE"
+        }, "/work")?
+        assert bkp_out.contains("Backup complete")
+
+        let ver_out = execute_with_codec(CliCommand.Verify {
+            backup_dir: "/usb/bloot"
+            cipher: bloot_core.CipherKind.Gpg
+            secret_env: "BLOOT_PASSPHRASE"
+            drop_cache: false
+        }, "/work")?
+        assert ver_out.contains("Verify OK")
+
+        // Dry-run preview must not create target file.
+        std.sys.Fs.make_dir_all("/fresh")?
+        let dry_out = execute_with_codec(CliCommand.Restore {
+            backup_dir: "/usb/bloot"
+            target_home: "/fresh"
+            cipher: bloot_core.CipherKind.Gpg
+            secret_env: "BLOOT_PASSPHRASE"
+            apply: false
+        }, "/work")?
+        assert dry_out.contains("dry-run preview")
+        assert !std.sys.Fs.exists("/fresh/Documents/notes.txt")?
+
+        // Apply restore extracts the file.
+        let app_out = execute_with_codec(CliCommand.Restore {
+            backup_dir: "/usb/bloot"
+            target_home: "/fresh"
+            cipher: bloot_core.CipherKind.Gpg
+            secret_env: "BLOOT_PASSPHRASE"
+            apply: true
+        }, "/work")?
+        assert app_out.contains("Restore complete")
+        assert std.sys.Fs.read_text("/fresh/Documents/notes.txt")? == "stage 1 cli notes"
+    }
+}

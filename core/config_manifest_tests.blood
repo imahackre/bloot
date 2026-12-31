@@ -1,0 +1,176 @@
+namespace bloot_core
+
+test "config default roundtrip and custom fields" {
+    let def = default_config()
+    let rendered = render_config(def)
+    let parsed = parse_config(rendered)?
+    assert parsed == def
+
+    let custom_toml = """
+version = 1
+
+[backup]
+cipher = "age"
+include = ["Documents", ".ssh", "Projects/bloot"]
+exclude = [".cache", "*.qcow2", "tmp*", "build/**"]
+zstd_window_log = 15
+max_restore_bytes = 1048576
+verify_drop_cache = false
+emergency_script = false
+"""
+    let custom = parse_config(custom_toml)?
+    assert custom.cipher == CipherKind.Age
+    assert custom.include == ["Documents", ".ssh", "Projects/bloot"]
+    assert custom.exclude == [".cache", "*.qcow2", "tmp*", "build/**"]
+    assert custom.zstd_window_log == 15u32
+    assert custom.max_restore_bytes == 1_048_576u64
+    assert !custom.verify_drop_cache
+    assert !custom.emergency_script
+    assert parse_config(render_config(custom))? == custom
+}
+
+test "config rejects unknown keys unsafe paths and bad values" {
+    // Unknown top-level key
+    assert (try parse_config("verison = 1\n")).is_err()
+    // Unknown [backup] key (catches typos like exlcude)
+    assert (try parse_config("[backup]\nexlcude = [\".cache\"]\n")).is_err()
+    // Unsupported version
+    assert (try parse_config("version = 2\n")).is_err()
+    // Bad cipher
+    assert (try parse_config("[backup]\ncipher = \"rot13\"\n")).is_err()
+    // Absolute include path
+    assert (try parse_config("[backup]\ninclude = [\"/etc/passwd\"]\n")).is_err()
+    // Parent traversal include path
+    assert (try parse_config("[backup]\ninclude = [\"../outside\"]\n")).is_err()
+    // Out of range window log
+    assert (try parse_config("[backup]\nzstd_window_log = 9\n")).is_err()
+    assert (try parse_config("[backup]\nzstd_window_log = 24\n")).is_err()
+    // Negative max_restore_bytes
+    assert (try parse_config("[backup]\nmax_restore_bytes = -1\n")).is_err()
+}
+
+test "config exclusion matching covers segments globs and prefixes" {
+    let pats = default_config().exclude
+    assert is_excluded(".cache", pats)
+    assert is_excluded(".cache/pip/wheel.whl", pats)
+    assert is_excluded("Projects/app/node_modules", pats)
+    assert is_excluded("Projects/app/node_modules/pkg/index.js", pats)
+    assert is_excluded(".local/share/Trash/files/old.txt", pats)
+    assert is_excluded("bloodboot-replaced/2026/a.txt", pats)
+    assert is_excluded("vms/disk.qcow2", pats)
+    assert is_excluded("Downloads/pop-os.iso", pats)
+    assert is_excluded("fake-usb.img", pats)
+
+    // Must not falsely exclude normal paths with similar substrings
+    assert !is_excluded("Documents/my_cache_notes.txt", pats)
+    assert !is_excluded("Projects/node_modules_guide.md", pats)
+    assert !is_excluded("Pictures/island.png", pats)
+
+    // Custom prefix/tree globs
+    let custom: Vec<str> = ["tmp*", "build/**", "logs/"]
+    assert is_excluded("Documents/tmp_draft.txt", custom)
+    assert is_excluded("build/out/app", custom)
+    assert is_excluded("logs/run.log", custom)
+    assert !is_excluded("Documents/attempt.txt", custom)
+}
+
+test "manifest render parse roundtrip including spaces quotes utf8 and escapes" {
+    let empty_hash = sha256_bytes_hex(std.bytes.of_str("").view_of())
+    let doc_hash = sha256_bytes_hex(std.bytes.of_str("hello world").view_of())
+    let m = Manifest {
+        version: 1u32
+        cipher: "gpg"
+        archive_name: "backup.tar.zst.gpg"
+        archive_size: 4096u64
+        archive_sha256: doc_hash.clone()
+        total_bytes: 11u64
+        entries: [
+            ManifestEntry {
+                kind: EntryKind.Dir
+                mode: 0o700u32
+                size: 0u64
+                sha256: ""
+                link_target: ""
+                path: ".ssh"
+            },
+            ManifestEntry {
+                kind: EntryKind.File
+                mode: 0o644u32
+                size: 11u64
+                sha256: doc_hash
+                link_target: ""
+                path: "Documents/café \"quote\" name.txt"
+            },
+            ManifestEntry {
+                kind: EntryKind.File
+                mode: 0o600u32
+                size: 0u64
+                sha256: empty_hash
+                link_target: ""
+                path: "Documents/tab\there.txt"
+            },
+            ManifestEntry {
+                kind: EntryKind.Symlink
+                mode: 0o777u32
+                size: 0u64
+                sha256: ""
+                link_target: "../Documents/café \"quote\" name.txt"
+                path: "Notes/link.txt"
+            },
+        ]
+    }
+    let rendered = render_manifest(m)
+    let parsed = parse_manifest(rendered)?
+    assert parsed == m
+}
+
+test "manifest rejects malformed headers duplicates and unsafe paths" {
+    let h = sha256_bytes_hex(std.bytes.of_str("x").view_of())
+
+    // Missing version header
+    assert (try parse_manifest("# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: $h\n# entries: 0\n# total-bytes: 0\n")).is_err()
+
+    // Bad archive SHA-256 length
+    assert (try parse_manifest("# bloot-manifest v1\n# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: deadbeef\n# entries: 0\n# total-bytes: 0\n")).is_err()
+
+    // Duplicate entry path
+    let dup = "# bloot-manifest v1\n# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: $h\n# entries: 2\n# total-bytes: 2\nF\t0644\t1\t$h\ta.txt\nF\t0644\t1\t$h\ta.txt\n"
+    assert (try parse_manifest(dup)).is_err()
+
+    // Escaping path
+    let bad_path = "# bloot-manifest v1\n# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: $h\n# entries: 1\n# total-bytes: 1\nF\t0644\t1\t$h\t../escape.txt\n"
+    assert (try parse_manifest(bad_path)).is_err()
+
+    // Escaping symlink target
+    let bad_link = "# bloot-manifest v1\n# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: $h\n# entries: 1\n# total-bytes: 0\nL\t0777\t0\t../../etc/passwd\tnotes/bad\n"
+    assert (try parse_manifest(bad_link)).is_err()
+
+    // Count mismatch
+    let bad_cnt = "# bloot-manifest v1\n# cipher: gpg\n# archive: a.gpg\n# archive-size: 1\n# archive-sha256: $h\n# entries: 2\n# total-bytes: 1\nF\t0644\t1\t$h\ta.txt\n"
+    assert (try parse_manifest(bad_cnt)).is_err()
+}
+
+test "sha256 matches NIST FIPS 180-4 vectors and system sha256sum" {
+    assert sha256_bytes_hex(std.bytes.of_str("").view_of()) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_bytes_hex(std.bytes.of_str("abc").view_of()) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_bytes_hex(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of()) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+
+    // Differential check against system sha256sum on a real file.
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_sha_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let sample = tmp.join("payload.bin")?
+        let buf = std.bytes.Bytes.with_capacity(131072)
+        for i in 0u64..131072u64 {
+            buf.push_byte(((i * 37u64 + 13u64) % 251u64).to_u8())
+        }
+        std.sys.Fs.write(sample, std.bytes.Bytes.into_vec(move buf))?
+        let (got_hex, got_len) = sha256_file_hex(sample)?
+        assert got_len == 131072u64
+
+        let cmd = std.sys.command("sha256sum")
+        std.sys.arg(mut cmd, sample)
+        let out = std.sys.Process.run(cmd)?
+        assert out.stdout.starts_with(got_hex)
+    }
+}
