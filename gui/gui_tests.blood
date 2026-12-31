@@ -1,0 +1,293 @@
+namespace bloot_gui
+
+priv fn test_ui_theme(mode: bloot_core.ThemeMode) -> ui.tokens.Theme {
+    match mode {
+        .Dark => ui.tokens.Theme.Dark
+        .Light => ui.tokens.Theme.Light
+    }
+}
+
+priv fn on_gui_msg_sim(mut st: bloot_core.AppState, move msg: bloot_core.AppMsg, move cmds: ui.Cmds<bloot_core.AppMsg>) -> ui.Cmds<bloot_core.AppMsg> {
+    let eff = bloot_core.reduce_app_msg(mut st, msg)
+    if eff is .QuitApp {
+        cmds.quit()
+        return move cmds
+    }
+    bloot_core.apply_simulated_effect(mut st, eff)
+    move cmds
+}
+
+priv fn assert_gui_scene_clean(
+    st: bloot_core.AppState,
+    vw: f32,
+    vh: f32,
+    reduced: bool,
+    label: str,
+) {
+    let w = ui.Scene.open<bloot_core.AppMsg>(2048u64, vw, vh)
+    if reduced {
+        w.prefer(ui.MotionPref.Reduced)
+    }
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw_gui)
+
+    let ui_theme = test_ui_theme(st.theme)
+    let layout_cfg = ui.LayoutLintConfig { theme: ui_theme, ..ui.LayoutLintConfig.strict() }
+    let layout_findings = ui.lint_layout(w, layout_cfg)
+    if !layout_findings.is_empty() {
+        let first = layout_findings[0u64]
+        dbg("ui.lint_layout FAILED [$label] ${vw}x${vh} scale=${st.text_scale_pct}%: rule=${first.rule} node=${first.node} detail=${first.detail} rect=(${first.rect.x},${first.rect.y},${first.rect.w}x${first.rect.h})")
+        assert false
+    }
+
+    let contrast_findings: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(
+        w,
+        ui.ContrastConfig { theme: ui_theme, min_text: 4.5, min_ui: 3.0 },
+        mut contrast_findings,
+    )
+    if !contrast_findings.is_empty() {
+        let first = contrast_findings[0u64]
+        dbg("ui.lint_contrast FAILED [$label] ${vw}x${vh} scale=${st.text_scale_pct}%: node=${first.node} ratio=${first.measured} min=${first.limit} detail=${first.detail}")
+        assert false
+    }
+}
+
+priv fn step_scene(mut w: ui.Scene<bloot_core.AppMsg>, st: bloot_core.AppState) {
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(st, mut sh, ui.OutlineText {}, draw_gui)
+}
+
+priv fn click_gui_id(mut w: ui.Scene<bloot_core.AppMsg>, mut st: bloot_core.AppState, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    if !(r.w > 0.0 && r.h > 0.0) {
+        return false
+    }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    w.input_with(mut st, ui.Input.Down { x: cx, y: cy }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Up { x: cx, y: cy }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    true
+}
+
+test "gui: Layer 1 strict layout lint and WCAG AA contrast pass across viewports, themes, 200% scale, and reduced motion" {
+    let viewports: Vec<(f32, f32)> = [
+        (640.0, 480.0),
+        (1024.0, 700.0),
+        (1440.0, 900.0),
+    ]
+    let themes: Vec<bloot_core.ThemeMode> = [.Dark, .Light]
+    let scales: Vec<u32> = [100u32, 200u32]
+
+    for th in themes {
+        for sc in scales {
+            for vp in viewports {
+                let reduced = sc == 200u32
+
+                // 1. Step 1: Drive (locked internal + eligible USB)
+                let st_drive = bloot_core.sample_test_state()
+                st_drive.theme = th
+                st_drive.text_scale_pct = sc
+                st_drive.reduced_motion = reduced
+                assert_gui_scene_clean(st_drive, vp.0, vp.1, reduced, "drive")
+
+                // 2. Step 1: Empty state (no USB drives)
+                let st_empty = bloot_core.default_app_state("/home/demo")
+                st_empty.theme = th
+                st_empty.text_scale_pct = sc
+                assert_gui_scene_clean(st_empty, vp.0, vp.1, reduced, "drive_empty")
+
+                // 3. Step 1: Erase Confirmation Modal (locked and unlocked)
+                let _ = bloot_core.reduce_app_msg(mut st_drive, .SelectDevice { path: "/dev/sdb" })
+                let _ = bloot_core.reduce_app_msg(mut st_drive, .OpenEraseModal)
+                assert_gui_scene_clean(st_drive, vp.0, vp.1, reduced, "erase_modal_locked")
+                let _ = bloot_core.reduce_app_msg(mut st_drive, .SetEraseConfirmInput { text: "sdb" })
+                assert_gui_scene_clean(st_drive, vp.0, vp.1, reduced, "erase_modal_unlocked")
+
+                // 4. Step 2: Backup checklist + error banner + progress bar
+                let st_bkp = bloot_core.sample_test_state()
+                st_bkp.theme = th
+                st_bkp.text_scale_pct = sc
+                st_bkp.step = .Backup
+                st_bkp.passphrase = "short"
+                st_bkp.passphrase_confirm = "mismatch"
+                st_bkp.backup_running = true
+                st_bkp.backup_progress_pct = 55u32
+                st_bkp.backup_progress_path = "/home/demo/Projects/bloot/very/deep/nested/backup.tar.zst"
+                st_bkp.error_msg = "Example error banner for layout verification"
+                assert_gui_scene_clean(st_bkp, vp.0, vp.1, reduced, "backup")
+
+                // 5. Step 3: Add ISO (supported + unsupported error)
+                let st_iso = bloot_core.sample_test_state()
+                st_iso.theme = th
+                st_iso.text_scale_pct = sc
+                st_iso.step = .AddIso
+                let eff_iso = bloot_core.reduce_app_msg(mut st_iso, .InspectIso)
+                bloot_core.apply_simulated_effect(mut st_iso, eff_iso)
+                assert_gui_scene_clean(st_iso, vp.0, vp.1, reduced, "iso_supported")
+                st_iso.iso_status = .Unsupported { reason: "No loopback.cfg or distro profile found" }
+                assert_gui_scene_clean(st_iso, vp.0, vp.1, reduced, "iso_unsupported")
+
+                // 6. Step 4: Verify (pending + passed)
+                let st_ver = bloot_core.sample_test_state()
+                st_ver.theme = th
+                st_ver.text_scale_pct = sc
+                st_ver.step = .Verify
+                assert_gui_scene_clean(st_ver, vp.0, vp.1, reduced, "verify_pending")
+                bloot_core.apply_simulated_effect(mut st_ver, .RunVerify)
+                assert_gui_scene_clean(st_ver, vp.0, vp.1, reduced, "verify_passed")
+
+                // 7. Mode 2: Restore (pre-preview + post-preview)
+                let st_rest = bloot_core.sample_test_state()
+                st_rest.theme = th
+                st_rest.text_scale_pct = sc
+                st_rest.mode = .Restore
+                assert_gui_scene_clean(st_rest, vp.0, vp.1, reduced, "restore_pre")
+                st_rest.restore_passphrase = "correct-horse-battery"
+                bloot_core.apply_simulated_effect(mut st_rest, .RunRestorePreview)
+                assert_gui_scene_clean(st_rest, vp.0, vp.1, reduced, "restore_post")
+            }
+        }
+    }
+}
+
+test "gui: Layer 1 synthetic clicks and keys enforce Erase modal safety lock and Esc cancel" {
+    let w = ui.Scene.open<bloot_core.AppMsg>(2048u64, 1024.0, 700.0)
+    let st = bloot_core.sample_test_state()
+    step_scene(mut w, st)
+
+    let pane_id = ui.Id.root().child("root").child("shell_wide").child("main_scroll").child("pane")
+    let drive_card = pane_id.child("drive_card")
+
+    // Clicking locked internal NVMe drive button (dev_0/select) must NOT select it.
+    let locked_btn = drive_card.child("dev_0").child("select")
+    let _ = click_gui_id(mut w, mut st, locked_btn)
+    assert st.selected_device_name.is_empty()
+
+    // Click eligible USB drive (dev_1/select) -> selects sdb.
+    let usb_btn = drive_card.child("dev_1").child("select")
+    assert click_gui_id(mut w, mut st, usb_btn)
+    assert st.selected_device_name == "sdb"
+
+    // Click "Erase and Prepare USB" -> opens modal.
+    let open_erase_btn = drive_card.child("actions").child("open_erase")
+    assert click_gui_id(mut w, mut st, open_erase_btn)
+    assert st.erase_modal_open
+    assert !bloot_core.can_confirm_erase(st)
+
+    // Clicking disabled Confirm Erase inside modal must be ignored.
+    let modal_panel = ui.Id.root().child("root").child("erase_modal").child("center").child("panel")
+    let confirm_btn = modal_panel.child("actions").child("confirm")
+    let _ = click_gui_id(mut w, mut st, confirm_btn)
+    assert !st.usb_prepared
+    assert st.erase_modal_open
+
+    // Focus confirm text field, type wrong basename "sda", press Enter -> still ignored.
+    let confirm_input = modal_panel.child("confirm_field").child("input")
+    w.input_with(mut st, ui.Input.Focus { id: confirm_input }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "sda" }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.erase_confirm_input == "sda"
+    assert !bloot_core.can_confirm_erase(st)
+    w.input_with(mut st, ui.Input.Key { key: .Enter }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert !st.usb_prepared
+
+    // Press Esc -> closes modal and clears confirmation text.
+    w.input_with(mut st, ui.Input.Key { key: .Escape }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert !st.erase_modal_open
+    assert st.erase_confirm_input.is_empty()
+
+    // Reopen modal, type exact "sdb", press bare Enter -> STILL must NOT trigger destructive erase!
+    assert click_gui_id(mut w, mut st, open_erase_btn)
+    assert st.erase_modal_open
+    w.input_with(mut st, ui.Input.Focus { id: confirm_input }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "sdb" }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert bloot_core.can_confirm_erase(st)
+    w.input_with(mut st, ui.Input.Key { key: .Enter }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert !st.usb_prepared
+    assert st.erase_modal_open
+
+    // Explicitly click now-enabled Confirm Erase -> prepares USB and advances to Step 2 Backup.
+    assert click_gui_id(mut w, mut st, confirm_btn)
+    assert st.usb_prepared
+    assert !st.erase_modal_open
+    assert st.step is .Backup
+}
+
+test "gui: Layer 1 keyboard-only Prepare and Restore flows enforce Dry-Run Preview gate" {
+    let w = ui.Scene.open<bloot_core.AppMsg>(2048u64, 1024.0, 700.0)
+    let st = bloot_core.sample_test_state()
+    step_scene(mut w, st)
+
+    let rail = ui.Id.root().child("root").child("shell_wide").child("rail")
+    let pane = ui.Id.root().child("root").child("shell_wide").child("main_scroll").child("pane")
+
+    // Activate Step 2 Backup via keyboard Activate (zero mouse coordinates).
+    w.input_with(mut st, ui.Input.Activate { id: rail.child("step_backup") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.step is .Backup
+
+    let bkp_card = pane.child("backup_card")
+    // Toggle App Configs checkbox via Activate.
+    w.input_with(mut st, ui.Input.Activate { id: bkp_card.child("fld_4") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.folders[4u64].enabled
+
+    // Enter matching passphrases via Focus + Commit.
+    w.input_with(mut st, ui.Input.Focus { id: bkp_card.child("pass_field").child("input") }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "keyboard-only-secret" }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Focus { id: bkp_card.child("pass_confirm_field").child("input") }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "keyboard-only-secret" }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+
+    // Activate Start Backup via keyboard.
+    w.input_with(mut st, ui.Input.Activate { id: bkp_card.child("actions").child("start_backup") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.backup_done
+
+    // Step 3: Add ISO via keyboard.
+    w.input_with(mut st, ui.Input.Activate { id: rail.child("step_iso") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    let iso_card = pane.child("iso_card")
+    w.input_with(mut st, ui.Input.Activate { id: iso_card.child("actions").child("inspect_iso") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    w.input_with(mut st, ui.Input.Activate { id: iso_card.child("actions").child("add_iso") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.iso_added
+
+    // Step 4: Verify via keyboard.
+    w.input_with(mut st, ui.Input.Activate { id: rail.child("step_verify") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    let ver_card = pane.child("verify_card")
+    w.input_with(mut st, ui.Input.Activate { id: ver_card.child("run_verify") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.verified_done
+
+    // Switch to Restore mode via keyboard.
+    w.input_with(mut st, ui.Input.Activate { id: rail.child("mode_restore") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.mode is .Restore
+
+    let rest_card = pane.child("restore_card")
+    w.input_with(mut st, ui.Input.Focus { id: rest_card.child("rest_pass_field").child("input") }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "keyboard-only-secret" }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+
+    // Attempting to activate Restore before Dry-Run Preview must be ignored.
+    w.input_with(mut st, ui.Input.Activate { id: rest_card.child("actions").child("run_apply") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert !st.restore_applied
+
+    // Run Dry-Run Preview, then activate Restore Files to Home.
+    w.input_with(mut st, ui.Input.Activate { id: rest_card.child("actions").child("run_preview") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.restore_preview_done
+    w.input_with(mut st, ui.Input.Activate { id: rest_card.child("actions").child("run_apply") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.restore_applied
+}

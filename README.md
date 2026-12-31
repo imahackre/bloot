@@ -33,15 +33,16 @@ USB (GPT, UEFI x86-64)
 
 - `core/` (`bloot_core`): pure archive, compression, encryption, verification, USB safety gate, and GRUB menu engine.
 - `cli/` (`bloot`): portable CLI and `pkg/tui` fallback binary with zero GPU or desktop library dependencies.
-- `gui/` (`bloot_gui`, Stage 3): native desktop interface built on Blood `pkg/ui` and selected components adapted from [withden/blood-ui](https://github.com/withden/blood-ui).
-- `docs/`: design notes and test specifications ([architecture.md](docs/architecture.md), [testing-plan.md](docs/testing-plan.md), [stage-0-report.md](docs/stage-0-report.md), [stage-1-report.md](docs/stage-1-report.md), [stage-2-report.md](docs/stage-2-report.md)).
+- `gui/` (`bloot_gui`): native Wayland/X11 desktop interface built on Blood `pkg/ui` and `pkg/ui.app` with Light/Dark semantic tokens modeled on [withden/blood-ui](https://github.com/withden/blood-ui).
+- `docs/`: design notes and test specifications ([architecture.md](docs/architecture.md), [testing-plan.md](docs/testing-plan.md), [stage-0-report.md](docs/stage-0-report.md), [stage-1-report.md](docs/stage-1-report.md), [stage-2-report.md](docs/stage-2-report.md), [stage-3-report.md](docs/stage-3-report.md)).
 
 ## Current status
 
-Stage 2 is complete on `blood 0.0.28` (`30/30` workspace tests passing, `200/200` `SimFs` crash/fault seeds passing, `0` lint findings, `blood build bloot.main` clean):
+Stage 3 is complete on `blood 0.0.28` (`40/40` workspace tests passing, `200/200` `SimFs` crash/fault seeds passing, `0` lint findings, both `bloot.main` and `bloot_gui.main` binaries building cleanly):
 
 - **Stage 1 (`bloot_core` backup/restore engine + CLI):** `bloot.toml` config (`pkg/toml`), path/symlink safety, deterministic `$HOME` scanning, streaming PAX tar + zstd backup with TOCTOU checks and 2-phase crash-safe commit, SHA-256 `manifest.txt`, page-cache-bypassing `verify`, conflict-preserving `restore` with dry-run preview and `.ssh` hardening, `EMERGENCY-RESTORE.sh`, and external `gpg`/`age` encryption. Verified with `MemFs`, `std.sim.sim_fs_cut_sweep`, 200-seed `SimFsFaults`, `pkg/verify` lifecycle proofs, all 10 hostile tarballs, and all 7 real-`gpg` bit-flip checks ([docs/stage-1-report.md](docs/stage-1-report.md)).
 - **Stage 2 (USB safety gate, GPT/GRUB UEFI init, and ISO engine):** 11-guard `lsblk --json` + `udevadm` USB safety gate (`26`-case refusal matrix + `11`-mutant `verify.breaks` gate), standalone UEFI `BOOTX64.EFI` builder via `grub-mkimage`, distro-agnostic ISO detector (`loopback.cfg`, Ubuntu/Pop!_OS `casper`, Fedora, Arch, Alpine; explicit refusal on unsupported ISOs), atomic `add-iso` with `grub-script-check`, unprivileged `init-image` disk builder, and live Layer 3 (`sfdisk`, `fsck.vfat`, `e2fsck`, `dumpe2fs`) plus Layer 4 headless QEMU + OVMF UEFI GRUB loopback boot verification ([docs/stage-2-report.md](docs/stage-2-report.md)).
+- **Stage 3 (Portable TUI + Native Desktop GUI + Layer 1 verification):** Shared `bloot_core` UI state machine (`core/ui_state.blood`), portable zero-GPU `pkg/tui` fallback (`bloot tui`, linked only against `libc`), and native Wayland/X11 desktop interface (`bloot_gui` in `gui/`). Verified headlessly with `ui.lint_layout(..., strict())` and `ui.lint_contrast` (WCAG AA 4.5:1 text / 3.0:1 UI) across 132 screen/viewport/theme/200%-scale/reduced-motion combinations, synthetic click and keyboard-only Prepare/Restore/Erase-modal safety tests, `tui.lint_layout` across wide/narrow/mono terminals, and raw ANSI/OSC/CR/BiDi escape-injection sanitization checks ([docs/stage-3-report.md](docs/stage-3-report.md)).
 
 ## Host prerequisites
 
@@ -59,6 +60,7 @@ Pop!_OS warning: install `grub-efi-amd64-bin` and `grub-common` only. Do not ins
 
 | Command | Purpose |
 | --- | --- |
+| `bloot tui [--restore]` | Launch interactive terminal UI (zero GPU or desktop library dependencies) |
 | `bloot devices` | List block devices and USB safety eligibility (`ELIGIBLE` vs `LOCKED`) |
 | `sudo bloot init <device> --confirm <name>` | Partition a verified removable USB drive and install UEFI GRUB |
 | `bloot init-image <file.img>` | Build an unprivileged bootable GPT UEFI USB disk image for virtual testing |

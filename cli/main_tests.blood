@@ -1,8 +1,9 @@
 namespace bloot
 
-test "usage mentions stage 1 and stage 2 commands" {
+test "usage mentions stage 1, stage 2, and stage 3 commands" {
     let u = usage()
-    assert u.contains("bloot 0.1.0-dev (Stage 2)")
+    assert u.contains("bloot 0.1.0-dev (Stage 3)")
+    assert u.contains("bloot tui")
     assert u.contains("bloot devices")
     assert u.contains("bloot init")
     assert u.contains("bloot init-image")
@@ -19,6 +20,12 @@ test "cli arg parsing covers stage 1 and stage 2 commands and errors" {
     assert parse_cli_args(["--help"])? == CliCommand.Help
     assert parse_cli_args(["devices"])? == CliCommand.Devices { allow_loop_for_test: false }
     assert parse_cli_args(["devices", "--allow-loop-device-for-test"])? == CliCommand.Devices { allow_loop_for_test: true }
+    assert parse_cli_args(["tui"])? == CliCommand.Tui { home_dir: "", backup_dir: "", start_restore: false }
+    assert parse_cli_args(["tui", "--home", "/h", "--backup-dir", "/usb/bloot", "--restore"])? == CliCommand.Tui {
+        home_dir: "/h"
+        backup_dir: "/usb/bloot"
+        start_restore: true
+    }
     assert parse_cli_args(["init", "/dev/sdb", "--confirm", "sdb", "--efi-mb", "512", "--serial"])? == CliCommand.UsbInit {
         device_path: "/dev/sdb"
         confirm_basename: "sdb"

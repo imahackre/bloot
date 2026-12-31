@@ -1,0 +1,20 @@
+namespace bloot_gui
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, bloot_core.PosixModes, bloot_core.GpgCrypto } {
+        let home = match std.sys.Env.var("HOME") {
+            .Some(v) => v
+            .None => "/home/user"
+        }
+        let state = bloot_core.default_app_state(home)
+        bloot_core.execute_live_effect(mut state, .RefreshDevices)
+        ui.app.run(
+            "bloot - Single-USB Linux Migration",
+            1040.0,
+            720.0,
+            move state,
+            draw_gui,
+            on_gui_msg_live,
+        )
+    }
+}

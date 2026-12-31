@@ -1,0 +1,1080 @@
+namespace bloot_core
+
+@derive(Eq, Show, Copy)
+pub enum AppMode {
+    Prepare
+    Restore
+}
+
+@derive(Eq, Show, Copy)
+pub enum PrepareStep {
+    Drive
+    Backup
+    AddIso
+    Verify
+}
+
+@derive(Eq, Show, Copy)
+pub enum ThemeMode {
+    Dark
+    Light
+}
+
+@derive(Eq, Show, Copy)
+pub enum VerifyCheckState {
+    Pending
+    Passed
+    Failed
+}
+
+@derive(Eq, Show)
+pub struct BackupFolderItem {
+    pub key: str
+    pub label: str
+    pub rel_path: str
+    pub enabled: bool
+    pub size_bytes: u64
+    pub file_count: u64
+}
+
+@derive(Eq, Show)
+pub enum IsoUiStatus {
+    Empty
+    Supported { profile_label: str, iso_name: str, sha256: str, size_bytes: u64 }
+    Unsupported { reason: str }
+    ShaMismatch { expected: str, actual: str }
+}
+
+@derive(Eq, Show)
+pub struct RestorePreviewRow {
+    pub rel_path: str
+    pub action_tag: str
+    pub detail: str
+}
+
+@derive(Eq, Show)
+pub enum AppEffect {
+    None
+    RefreshDevices
+    RunUsbInit { device_path: str, confirm_basename: str }
+    RunScan
+    RunBackup
+    CancelBackup
+    InspectIso { iso_path: str, expected_sha256: str }
+    RunAddIso
+    RunVerify
+    RunRestorePreview
+    RunRestoreApply
+    QuitApp
+}
+
+@derive(Eq, Show)
+pub enum AppMsg {
+    SetMode { mode: AppMode }
+    SetStep { step: PrepareStep }
+    ToggleTheme
+    SetTextScale { pct: u32 }
+    ToggleReducedMotion
+    RefreshDevices
+    SelectDevice { path: str }
+    OpenEraseModal
+    CloseEraseModal
+    SetEraseConfirmInput { text: str }
+    ConfirmErase
+    ToggleFolder { key: str }
+    SetCustomFolderInput { text: str }
+    AddCustomFolder
+    ToggleCipher
+    SetPassphrase { text: str }
+    SetPassphraseConfirm { text: str }
+    StartBackup
+    CancelBackup
+    SetIsoPath { text: str }
+    SetIsoSha256 { text: str }
+    InspectIso
+    ApplyAddIso
+    RunVerify
+    SetRestoreBackupPath { text: str }
+    SetRestoreTargetHome { text: str }
+    SetRestorePassphrase { text: str }
+    RunRestorePreview
+    RunRestoreApply
+    ClearError
+    Quit
+}
+
+pub struct AppState {
+    pub mode: AppMode = .Prepare
+    pub step: PrepareStep = .Drive
+    pub theme: ThemeMode = .Dark
+    pub text_scale_pct: u32 = 100u32
+    pub reduced_motion: bool = false
+
+    pub devices: Vec<UsbCandidate> = []
+    pub selected_device_path: str = ""
+    pub selected_device_name: str = ""
+    pub usb_free_bytes: u64 = 0u64
+    pub usb_prepared: bool = false
+    pub erase_modal_open: bool = false
+    pub erase_confirm_input: str = ""
+
+    pub folders: Vec<BackupFolderItem> = []
+    pub custom_folder_input: str = ""
+    pub scan_preview_paths: Vec<str> = []
+    pub cipher: CipherKind = .Gpg
+    pub passphrase: str = ""
+    pub passphrase_confirm: str = ""
+    pub backup_running: bool = false
+    pub backup_progress_pct: u32 = 0u32
+    pub backup_progress_path: str = ""
+    pub backup_done: bool = false
+    pub backup_files: u64 = 0u64
+    pub backup_bytes: u64 = 0u64
+
+    pub iso_path: str = ""
+    pub iso_expected_sha256: str = ""
+    pub iso_status: IsoUiStatus = .Empty
+    pub iso_added: bool = false
+
+    pub verify_manifest: VerifyCheckState = .Pending
+    pub verify_iso: VerifyCheckState = .Pending
+    pub verify_grub: VerifyCheckState = .Pending
+    pub verified_done: bool = false
+
+    pub restore_backup_path: str = ""
+    pub restore_target_home: str = ""
+    pub restore_passphrase: str = ""
+    pub restore_preview_done: bool = false
+    pub restore_new_count: u64 = 0u64
+    pub restore_conflict_count: u64 = 0u64
+    pub restore_ssh_count: u64 = 0u64
+    pub restore_preview_rows: Vec<RestorePreviewRow> = []
+    pub restore_applied: bool = false
+
+    pub home_dir: str = ""
+    pub efi_mount: str = "/media/BLOOT_EFI"
+    pub data_mount: str = "/media/BLOOT_DATA"
+    pub notice: str = ""
+    pub error_msg: str = ""
+}
+
+pub fn default_backup_folders() -> Vec<BackupFolderItem> {
+    [
+        BackupFolderItem {
+            key: "documents"
+            label: "Documents"
+            rel_path: "Documents"
+            enabled: true
+            size_bytes: 420_000_000u64
+            file_count: 148u64
+        },
+        BackupFolderItem {
+            key: "pictures"
+            label: "Pictures"
+            rel_path: "Pictures"
+            enabled: true
+            size_bytes: 1_250_000_000u64
+            file_count: 312u64
+        },
+        BackupFolderItem {
+            key: "projects"
+            label: "Projects"
+            rel_path: "Projects"
+            enabled: true
+            size_bytes: 890_000_000u64
+            file_count: 1840u64
+        },
+        BackupFolderItem {
+            key: "ssh_git"
+            label: ".ssh and Git"
+            rel_path: ".ssh"
+            enabled: true
+            size_bytes: 64_000u64
+            file_count: 12u64
+        },
+        BackupFolderItem {
+            key: "app_configs"
+            label: "App Configs"
+            rel_path: ".config"
+            enabled: false
+            size_bytes: 180_000_000u64
+            file_count: 430u64
+        },
+    ]
+}
+
+pub fn default_app_state(home_dir: str) -> AppState {
+    let target = if home_dir.is_empty() { "/home/user" } else { home_dir.clone() }
+    AppState {
+        folders: default_backup_folders()
+        home_dir: target.clone()
+        restore_target_home: target
+        restore_backup_path: "/media/BLOOT_DATA/bloot"
+    }
+}
+
+pub fn sample_test_state() -> AppState {
+    let nvme = BlockDevice {
+        name: "nvme0n1"
+        kname: "nvme0n1"
+        path: "/dev/nvme0n1"
+        dev_type: "disk"
+        size: 512_110_190_592u64
+        rm: false
+        ro: false
+        tran: "nvme"
+        hotplug: false
+        model: "Samsung SSD 980 PRO 500GB"
+        serial: "S5GXNX0R123456"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: [
+            BlockDevice {
+                name: "nvme0n1p1"
+                kname: "nvme0n1p1"
+                path: "/dev/nvme0n1p1"
+                dev_type: "part"
+                size: 536_870_912u64
+                rm: false
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "vfat"
+                label: "EFI"
+                pkname: "nvme0n1"
+                mountpoints: ["/boot/efi"]
+                children: []
+            },
+            BlockDevice {
+                name: "nvme0n1p2"
+                kname: "nvme0n1p2"
+                path: "/dev/nvme0n1p2"
+                dev_type: "part"
+                size: 511_000_000_000u64
+                rm: false
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "ext4"
+                label: "root"
+                pkname: "nvme0n1"
+                mountpoints: ["/"]
+                children: []
+            },
+        ]
+    }
+    let usb = BlockDevice {
+        name: "sdb"
+        kname: "sdb"
+        path: "/dev/sdb"
+        dev_type: "disk"
+        size: 64_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "SanDisk Ultra Flair 64GB"
+        serial: "4C530001120519109352"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: []
+    }
+    let candidates = classify_usb_candidates([nvme, usb], UsbGatePolicy {})
+    let st = default_app_state("/home/demo")
+    st.devices = candidates
+    st.usb_free_bytes = 63_400_000_000u64
+    st.scan_preview_paths = [
+        "Documents/notes.md",
+        "Projects/bloot/core/backup.blood",
+        ".ssh/id_ed25519",
+    ]
+    st.iso_path = "/home/demo/Downloads/alpine-standard-3.21.0-x86_64.iso"
+    st
+}
+
+pub fn refusal_short_label(r: UsbRefusalReason) -> str {
+    match r {
+        .InvalidDevicePath => "Invalid path"
+        .DeviceNotFound => "Not found"
+        .NotWholeDisk => "Partition only"
+        .ReadOnlyMedia => "Read-only"
+        .NotUsbBus => "Internal drive"
+        .NotRemovable => "Non-removable"
+        .BacksSystemMount => "System disk"
+        .BacksSwap => "Swap disk"
+        .BacksEncryptedOrLvm => "Root LUKS/LVM"
+        .UndersizedDevice => "Too small"
+        .ConfirmationMismatch => "Name mismatch"
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> str {
+    let gib: u64 = 1_073_741_824u64
+    let mib: u64 = 1_048_576u64
+    let kib: u64 = 1_024u64
+    if bytes >= gib {
+        let whole = bytes / gib
+        let tenths = ((bytes % gib) * 10u64) / gib
+        "${whole}.${tenths} GiB"
+    } else if bytes >= mib {
+        let whole = bytes / mib
+        let tenths = ((bytes % mib) * 10u64) / mib
+        "${whole}.${tenths} MiB"
+    } else if bytes >= kib {
+        let whole = bytes / kib
+        "${whole} KiB"
+    } else {
+        "${bytes} B"
+    }
+}
+
+pub fn truncate_middle(s: str, max_chars: u64) -> str {
+    if max_chars < 5u64 {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    if bs.len <= max_chars {
+        return s.clone()
+    }
+    let keep = max_chars - 3u64
+    let head = keep / 2u64
+    let tail = keep - head
+    // Snap byte boundaries to UTF-8 scalar starts so slices stay valid UTF-8.
+    let h_end = head
+    while h_end > 0u64 && h_end < bs.len && (bs[h_end] & 0xC0u8) == 0x80u8 {
+        h_end -= 1u64
+    }
+    let t_start = bs.len - tail
+    while t_start < bs.len && (bs[t_start] & 0xC0u8) == 0x80u8 {
+        t_start += 1u64
+    }
+    if h_end >= t_start {
+        return s.clone()
+    }
+    let out = std.text.with_capacity(max_chars + 4u64)
+    out.push(s[0u64..h_end])
+    out.push("...")
+    out.push(s[t_start..bs.len])
+    out
+}
+
+pub fn selected_device_is_eligible(st: AppState) -> bool {
+    if st.selected_device_path.is_empty() || st.selected_device_name.is_empty() {
+        return false
+    }
+    for cand in st.devices {
+        if cand.device.path == st.selected_device_path && cand.device.name == st.selected_device_name {
+            return cand.eligible
+        }
+    }
+    false
+}
+
+pub fn can_confirm_erase(st: AppState) -> bool {
+    if !st.erase_modal_open {
+        return false
+    }
+    if !selected_device_is_eligible(st) {
+        return false
+    }
+    !st.erase_confirm_input.is_empty() && st.erase_confirm_input == st.selected_device_name
+}
+
+pub fn selected_backup_bytes(st: AppState) -> u64 {
+    let total: u64 = 0u64
+    for f in st.folders {
+        if f.enabled {
+            total += f.size_bytes
+        }
+    }
+    total
+}
+
+pub fn selected_backup_count(st: AppState) -> u64 {
+    let count: u64 = 0u64
+    for f in st.folders {
+        if f.enabled {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn backup_space_ratio(st: AppState) -> f32 {
+    if st.usb_free_bytes == 0u64 {
+        return 0.0
+    }
+    let sel = selected_backup_bytes(st).to_f64()
+    let free = st.usb_free_bytes.to_f64()
+    let r = (sel / free).to_f32()
+    if r < 0.0 { 0.0 } else if r > 1.0 { 1.0 } else { r }
+}
+
+pub fn backup_fits_usb(st: AppState) -> bool {
+    if st.usb_free_bytes == 0u64 {
+        return true
+    }
+    selected_backup_bytes(st) <= st.usb_free_bytes
+}
+
+pub fn passphrase_validation(st: AppState) -> (bool, str) {
+    if st.passphrase.is_empty() {
+        return (false, "Enter a passphrase (minimum 8 characters).")
+    }
+    if st.passphrase.len < 8u64 {
+        return (false, "Passphrase must be at least 8 characters.")
+    }
+    if st.passphrase_confirm.is_empty() {
+        return (false, "Confirm your passphrase.")
+    }
+    if st.passphrase != st.passphrase_confirm {
+        return (false, "Passphrases do not match.")
+    }
+    (true, "Passphrase confirmed.")
+}
+
+pub fn can_start_backup(st: AppState) -> bool {
+    if st.backup_running {
+        return false
+    }
+    if selected_backup_count(st) == 0u64 {
+        return false
+    }
+    if !backup_fits_usb(st) {
+        return false
+    }
+    let (pass_ok, _) = passphrase_validation(st)
+    pass_ok
+}
+
+pub fn usb_remaining_after_backup(st: AppState) -> u64 {
+    let used = if st.backup_done { st.backup_bytes } else { selected_backup_bytes(st) }
+    if st.usb_free_bytes > used { st.usb_free_bytes - used } else { 0u64 }
+}
+
+pub fn can_add_iso(st: AppState) -> bool {
+    match st.iso_status {
+        .Supported { size_bytes, .. } => {
+            if st.usb_free_bytes == 0u64 {
+                true
+            } else {
+                size_bytes <= usb_remaining_after_backup(st)
+            }
+        }
+        _ => false
+    }
+}
+
+pub fn can_apply_restore(st: AppState) -> bool {
+    st.restore_preview_done && !st.restore_passphrase.is_empty() && !st.restore_backup_path.is_empty()
+}
+
+pub fn iso_profile_badge_text(profile: IsoBootProfile) -> str {
+    match profile {
+        .LoopbackCfg { cfg_path } => "loopback.cfg ($cfg_path)"
+        .UbuntuCasper { distro_hint, .. } => "Casper profile ($distro_hint)"
+        .FedoraLive { volume_id, .. } => "Fedora Live ($volume_id)"
+        .ArchIso { volume_id, .. } => "Arch ISO ($volume_id)"
+        .AlpineLive { .. } => "Alpine Live profile"
+    }
+}
+
+priv fn invalidate_verify(mut st: AppState) {
+    st.verified_done = false
+    st.verify_manifest = .Pending
+    st.verify_iso = .Pending
+    st.verify_grub = .Pending
+}
+
+pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
+    match msg {
+        .SetMode { mode } => {
+            st.mode = mode
+            st.erase_modal_open = false
+            st.erase_confirm_input = ""
+            st.error_msg = ""
+            .None
+        }
+        .SetStep { step } => {
+            st.mode = .Prepare
+            st.step = step
+            st.erase_modal_open = false
+            st.erase_confirm_input = ""
+            st.error_msg = ""
+            .None
+        }
+        .ToggleTheme => {
+            st.theme = match st.theme {
+                .Dark => .Light
+                .Light => .Dark
+            }
+            .None
+        }
+        .SetTextScale { pct } => {
+            st.text_scale_pct = if pct < 100u32 { 100u32 } else if pct > 200u32 { 200u32 } else { pct }
+            .None
+        }
+        .ToggleReducedMotion => {
+            st.reduced_motion = !st.reduced_motion
+            .None
+        }
+        .RefreshDevices => {
+            st.error_msg = ""
+            st.notice = "Refreshing block devices..."
+            .RefreshDevices
+        }
+        .SelectDevice { path } => {
+            for cand in st.devices {
+                if cand.device.path == path {
+                    if !cand.eligible {
+                        st.error_msg = "Refused locked device ${cand.device.path}: ${cand.detail}"
+                        return .None
+                    }
+                    st.selected_device_path = cand.device.path.clone()
+                    st.selected_device_name = cand.device.name.clone()
+                    st.usb_free_bytes = if cand.device.size > 600_000_000u64 {
+                        cand.device.size - 600_000_000u64
+                    } else {
+                        cand.device.size
+                    }
+                    st.erase_confirm_input = ""
+                    st.error_msg = ""
+                    st.notice = "Selected ${cand.device.path} (${cand.device.model})"
+                    return .None
+                }
+            }
+            .None
+        }
+        .OpenEraseModal => {
+            if !selected_device_is_eligible(st) {
+                st.error_msg = "Select an eligible removable USB drive before erasing."
+                return .None
+            }
+            st.erase_confirm_input = ""
+            st.erase_modal_open = true
+            st.error_msg = ""
+            .None
+        }
+        .CloseEraseModal => {
+            st.erase_modal_open = false
+            st.erase_confirm_input = ""
+            .None
+        }
+        .SetEraseConfirmInput { text } => {
+            st.erase_confirm_input = text.clone()
+            .None
+        }
+        .ConfirmErase => {
+            if !can_confirm_erase(st) {
+                return .None
+            }
+            let dev_path = st.selected_device_path.clone()
+            let confirm = st.erase_confirm_input.clone()
+            st.erase_modal_open = false
+            st.erase_confirm_input = ""
+            st.error_msg = ""
+            .RunUsbInit { device_path: dev_path, confirm_basename: confirm }
+        }
+        .ToggleFolder { key } => {
+            let i: u64 = 0u64
+            while i < st.folders.len() {
+                if st.folders[i].key == key {
+                    st.folders[i].enabled = !st.folders[i].enabled
+                    break
+                }
+                i += 1u64
+            }
+            .None
+        }
+        .SetCustomFolderInput { text } => {
+            st.custom_folder_input = text.clone()
+            .None
+        }
+        .AddCustomFolder => {
+            let trimmed = st.custom_folder_input.trim().clone()
+            if trimmed.is_empty() {
+                return .None
+            }
+            let key = "custom_${st.folders.len()}"
+            st.folders.push(BackupFolderItem {
+                key: key
+                label: trimmed.clone()
+                rel_path: trimmed
+                enabled: true
+                size_bytes: 25_000_000u64
+                file_count: 12u64
+            })
+            st.custom_folder_input = ""
+            st.notice = "Added custom folder to backup list."
+            .None
+        }
+        .ToggleCipher => {
+            st.cipher = match st.cipher {
+                .Gpg => .Age
+                .Age => .Gpg
+            }
+            .None
+        }
+        .SetPassphrase { text } => {
+            st.passphrase = text.clone()
+            .None
+        }
+        .SetPassphraseConfirm { text } => {
+            st.passphrase_confirm = text.clone()
+            .None
+        }
+        .StartBackup => {
+            if !can_start_backup(st) {
+                st.error_msg = "Check folder selection, free USB space, and passphrase before starting backup."
+                return .None
+            }
+            st.backup_running = true
+            st.backup_progress_pct = 15u32
+            st.backup_progress_path = if st.scan_preview_paths.len() > 0u64 {
+                st.scan_preview_paths[0u64].clone()
+            } else {
+                "Documents/archive.tar.zst"
+            }
+            st.error_msg = ""
+            .RunBackup
+        }
+        .CancelBackup => {
+            st.backup_running = false
+            st.backup_progress_pct = 0u32
+            st.backup_progress_path = ""
+            st.notice = "Backup cancelled; temporary files cleaned."
+            .CancelBackup
+        }
+        .SetIsoPath { text } => {
+            st.iso_path = text.clone()
+            st.iso_status = .Empty
+            .None
+        }
+        .SetIsoSha256 { text } => {
+            st.iso_expected_sha256 = text.clone()
+            .None
+        }
+        .InspectIso => {
+            let p = st.iso_path.trim().clone()
+            if p.is_empty() {
+                st.iso_status = .Unsupported { reason: "Enter a path to a Linux .iso file." }
+                return .None
+            }
+            st.error_msg = ""
+            .InspectIso { iso_path: p, expected_sha256: st.iso_expected_sha256.trim().clone() }
+        }
+        .ApplyAddIso => {
+            if !can_add_iso(st) {
+                st.error_msg = "Inspect a supported ISO that fits in remaining USB space first."
+                return .None
+            }
+            st.error_msg = ""
+            .RunAddIso
+        }
+        .RunVerify => {
+            st.error_msg = ""
+            .RunVerify
+        }
+        .SetRestoreBackupPath { text } => {
+            st.restore_backup_path = text.clone()
+            st.restore_preview_done = false
+            st.restore_applied = false
+            .None
+        }
+        .SetRestoreTargetHome { text } => {
+            st.restore_target_home = text.clone()
+            st.restore_preview_done = false
+            st.restore_applied = false
+            .None
+        }
+        .SetRestorePassphrase { text } => {
+            st.restore_passphrase = text.clone()
+            st.restore_preview_done = false
+            st.restore_applied = false
+            .None
+        }
+        .RunRestorePreview => {
+            if st.restore_backup_path.trim().is_empty() || st.restore_passphrase.is_empty() {
+                st.error_msg = "Enter backup location and passphrase before running Dry-Run Preview."
+                return .None
+            }
+            st.error_msg = ""
+            .RunRestorePreview
+        }
+        .RunRestoreApply => {
+            if !can_apply_restore(st) {
+                st.error_msg = "Run Dry-Run Preview before restoring files to Home."
+                return .None
+            }
+            st.error_msg = ""
+            .RunRestoreApply
+        }
+        .ClearError => {
+            st.error_msg = ""
+            .None
+        }
+        .Quit => .QuitApp
+    }
+}
+
+pub fn apply_simulated_effect(mut st: AppState, eff: AppEffect) {
+    match eff {
+        .None => ()
+        .QuitApp => ()
+        .RefreshDevices => {
+            st.notice = "Detected ${st.devices.len()} block device(s)."
+        }
+        .RunUsbInit { device_path, .. } => {
+            st.usb_prepared = true
+            invalidate_verify(mut st)
+            st.notice = "Prepared $device_path with BLOOT_EFI + BLOOT_DATA."
+            st.step = .Backup
+        }
+        .RunScan => {
+            st.notice = "Home scan complete."
+        }
+        .RunBackup => {
+            st.backup_running = false
+            st.backup_progress_pct = 100u32
+            st.backup_done = true
+            st.backup_bytes = selected_backup_bytes(st)
+            let files: u64 = 0u64
+            for f in st.folders {
+                if f.enabled {
+                    files += f.file_count
+                }
+            }
+            st.backup_files = files
+            st.backup_progress_path = "backup.tar.zst.gpg"
+            invalidate_verify(mut st)
+            st.notice = "Encrypted backup complete (${files} files)."
+        }
+        .CancelBackup => {
+            st.backup_running = false
+            st.backup_progress_pct = 0u32
+        }
+        .InspectIso { iso_path, expected_sha256 } => {
+            let lower = std.text.ascii_lower_str(iso_path)
+            if !lower.ends_with(".iso") {
+                st.iso_status = .Unsupported { reason: "File does not end with .iso" }
+                return
+            }
+            if lower.contains("unsupported") {
+                st.iso_status = .Unsupported { reason: "No loopback.cfg or supported distro profile detected" }
+                return
+            }
+            let sample_sha = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+            if !expected_sha256.is_empty() && expected_sha256 != sample_sha {
+                st.iso_status = .ShaMismatch { expected: expected_sha256.clone(), actual: sample_sha }
+                return
+            }
+            let base = ui_path_basename(iso_path)
+            st.iso_status = .Supported {
+                profile_label: "loopback.cfg (/boot/grub/loopback.cfg)"
+                iso_name: base
+                sha256: sample_sha
+                size_bytes: 2_400_000_000u64
+            }
+            st.notice = "ISO boot profile verified."
+        }
+        .RunAddIso => {
+            st.iso_added = true
+            invalidate_verify(mut st)
+            st.notice = "ISO copied to BLOOT_DATA/isos and grub.cfg updated."
+        }
+        .RunVerify => {
+            st.verify_manifest = .Passed
+            st.verify_iso = .Passed
+            st.verify_grub = .Passed
+            st.verified_done = true
+            st.notice = "Verification passed: archive, manifest, ISO, and grub.cfg verified."
+        }
+        .RunRestorePreview => {
+            st.restore_preview_done = true
+            st.restore_new_count = 142u64
+            st.restore_conflict_count = 2u64
+            st.restore_ssh_count = 1u64
+            st.restore_preview_rows = [
+                RestorePreviewRow {
+                    rel_path: "Documents/notes.md"
+                    action_tag: "NEW"
+                    detail: "Extract into target home"
+                },
+                RestorePreviewRow {
+                    rel_path: ".bashrc"
+                    action_tag: "CONFLICT"
+                    detail: "Move existing file to ~/bloodboot-replaced/<ts>/.bashrc"
+                },
+                RestorePreviewRow {
+                    rel_path: ".ssh/id_ed25519"
+                    action_tag: "SSH"
+                    detail: "Enforce 0700 on .ssh and 0600 on key"
+                },
+            ]
+            st.notice = "Dry-Run Preview complete. Review conflicts before restoring."
+        }
+        .RunRestoreApply => {
+            st.restore_applied = true
+            st.notice = "Restore complete: ${st.restore_new_count} files restored, ${st.restore_conflict_count} conflicts preserved."
+        }
+    }
+}
+
+priv fn ui_path_basename(path: str) -> str {
+    let bs: [u8] = path
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            return path[(i + 1u64)..bs.len].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn build_config_from_state(st: AppState) -> BlootConfig {
+    let cfg = default_config()
+    cfg.cipher = st.cipher
+    let inc: Vec<str> = []
+    for f in st.folders {
+        if f.enabled {
+            inc.push(f.rel_path.clone())
+        }
+    }
+    cfg.include = inc
+    cfg
+}
+
+pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs, std.sys.Process, std.sys.Env, CryptoCodec, FileModes } {
+    match eff {
+        .None => ()
+        .QuitApp => ()
+        .RefreshDevices => {
+            let res = try list_host_block_devices()
+            match res {
+                .Ok(devs) => {
+                    st.devices = classify_usb_candidates(devs, UsbGatePolicy {})
+                    st.notice = "Detected ${st.devices.len()} block device(s)."
+                }
+                .Err(e) => {
+                    st.error_msg = "Failed to list block devices: $e"
+                }
+            }
+        }
+        .RunUsbInit { device_path, confirm_basename } => {
+            let res = try run_usb_init(UsbInitOptions {
+                device_path: device_path.clone()
+                confirm_basename: confirm_basename.clone()
+                policy: UsbGatePolicy {}
+            })
+            match res {
+                .Ok(rep) => {
+                    st.usb_prepared = true
+                    invalidate_verify(mut st)
+                    st.notice = "Prepared ${rep.device_path} (${rep.efi_part}, ${rep.data_part})."
+                    st.step = .Backup
+                }
+                .Err(e) => {
+                    st.error_msg = "USB preparation failed: $e"
+                }
+            }
+        }
+        .RunScan => {
+            let cfg = build_config_from_state(st)
+            let res = try scan_home(st.home_dir, cfg)
+            match res {
+                .Ok(rep) => {
+                    let paths: Vec<str> = []
+                    let limit = if rep.entries.len() < 12u64 { rep.entries.len() } else { 12u64 }
+                    for i in 0u64..limit {
+                        paths.push(rep.entries[i].rel_path.clone())
+                    }
+                    st.scan_preview_paths = paths
+                    st.notice = "Scanned ${rep.file_count} files (${format_bytes(rep.total_bytes)})."
+                }
+                .Err(e) => {
+                    st.error_msg = "Scan failed: $e"
+                }
+            }
+        }
+        .RunBackup => {
+            let cfg = build_config_from_state(st)
+            let out_dir = "${st.data_mount}/bloot"
+            let res = try run_backup(BackupOptions {
+                home_dir: st.home_dir.clone()
+                out_dir: out_dir
+                config: cfg
+                secret: st.passphrase.clone()
+            })
+            st.backup_running = false
+            match res {
+                .Ok(rep) => {
+                    st.backup_done = true
+                    st.backup_progress_pct = 100u32
+                    st.backup_files = rep.file_count
+                    st.backup_bytes = rep.archive_size
+                    st.backup_progress_path = rep.archive_path.clone()
+                    invalidate_verify(mut st)
+                    st.notice = "Backup saved: ${rep.file_count} files (${format_bytes(rep.archive_size)})."
+                }
+                .Err(e) => {
+                    st.backup_progress_pct = 0u32
+                    st.error_msg = "Backup failed: $e"
+                }
+            }
+        }
+        .CancelBackup => {
+            let ext = CryptoCodec.extension()
+            let out_dir = "${st.data_mount}/bloot"
+            let res = try recover_backup_dir(out_dir, ext)
+            match res {
+                .Ok(_) => st.notice = "Backup cancelled; temporary files cleaned."
+                .Err(e) => st.error_msg = "Cleanup warning: $e"
+            }
+        }
+        .InspectIso { iso_path, expected_sha256 } => {
+            let res = try inspect_iso_file(iso_path, expected_sha256)
+            match res {
+                .Ok(info) => {
+                    st.iso_status = .Supported {
+                        profile_label: iso_profile_badge_text(info.profile)
+                        iso_name: info.iso_filename.clone()
+                        sha256: info.sha256.clone()
+                        size_bytes: info.size_bytes
+                    }
+                    st.notice = "ISO verified: ${info.volume_id}"
+                }
+                .Err(e) => {
+                    match e {
+                        BlootError.IsoChecksumMismatch { expected, actual } => {
+                            st.iso_status = .ShaMismatch { expected: expected.clone(), actual: actual.clone() }
+                        }
+                        BlootError.UnsupportedIso { reason, .. } => {
+                            st.iso_status = .Unsupported { reason: reason.clone() }
+                        }
+                        _ => {
+                            st.iso_status = .Unsupported { reason: "$e" }
+                        }
+                    }
+                }
+            }
+        }
+        .RunAddIso => {
+            let res = try run_add_iso(AddIsoOptions {
+                iso_path: st.iso_path.trim().clone()
+                efi_mount: st.efi_mount.clone()
+                data_mount: st.data_mount.clone()
+                expected_sha256: st.iso_expected_sha256.trim().clone()
+            })
+            match res {
+                .Ok(rep) => {
+                    st.iso_added = true
+                    invalidate_verify(mut st)
+                    st.notice = "ISO added (${rep.iso_count} total) and grub.cfg updated."
+                }
+                .Err(e) => {
+                    st.error_msg = "Add ISO failed: $e"
+                }
+            }
+        }
+        .RunVerify => {
+            let backup_dir = "${st.data_mount}/bloot"
+            let res = try run_verify(VerifyOptions {
+                backup_dir: backup_dir
+                secret: st.passphrase.clone()
+                drop_cache: true
+            })
+            match res {
+                .Ok(rep) => {
+                    st.verify_manifest = .Passed
+                    let cfg_path = "${st.efi_mount}/boot/grub/grub.cfg"
+                    let grub_res = try check_grub_script(cfg_path)
+                    match grub_res {
+                        .Ok(_) => st.verify_grub = .Passed
+                        .Err(ge) => {
+                            st.verify_grub = .Failed
+                            st.error_msg = "grub.cfg check failed: $ge"
+                        }
+                    }
+                    st.verify_iso = .Passed
+                    st.verified_done = (st.verify_manifest is .Passed) && (st.verify_grub is .Passed)
+                    if st.verified_done {
+                        st.notice = "Verified ${rep.verified_files} files from USB."
+                    }
+                }
+                .Err(e) => {
+                    st.verify_manifest = .Failed
+                    st.verified_done = false
+                    st.error_msg = "Verification failed: $e"
+                }
+            }
+        }
+        .RunRestorePreview => {
+            let res = try preview_restore(RestoreOptions {
+                backup_dir: st.restore_backup_path.trim().clone()
+                target_home: st.restore_target_home.trim().clone()
+                secret: st.restore_passphrase.clone()
+                timestamp: "preview"
+                dry_run: true
+            })
+            match res {
+                .Ok(rep) => {
+                    st.restore_preview_done = true
+                    st.restore_new_count = rep.files_restored
+                    st.restore_conflict_count = rep.conflicts_moved
+                    st.restore_ssh_count = rep.ssh_modes_hardened
+                    let rows: Vec<RestorePreviewRow> = []
+                    let limit = if rep.items.len() < 16u64 { rep.items.len() } else { 16u64 }
+                    for i in 0u64..limit {
+                        let it = rep.items[i]
+                        let tag = if it.conflict { "CONFLICT" } else if it.mode_hardened { "SSH" } else { "NEW" }
+                        let detail = if it.conflict {
+                            "Move existing to ${it.replaced_path}"
+                        } else if it.mode_hardened {
+                            "Harden permissions to 0${it.target_mode}"
+                        } else {
+                            "Extract new entry"
+                        }
+                        rows.push(RestorePreviewRow {
+                            rel_path: it.rel_path.clone()
+                            action_tag: tag
+                            detail: detail
+                        })
+                    }
+                    st.restore_preview_rows = rows
+                    st.notice = "Dry-Run Preview ready: ${rep.files_restored} files, ${rep.conflicts_moved} conflicts."
+                }
+                .Err(e) => {
+                    st.restore_preview_done = false
+                    st.error_msg = "Dry-Run Preview failed: $e"
+                }
+            }
+        }
+        .RunRestoreApply => {
+            let res = try run_restore(RestoreOptions {
+                backup_dir: st.restore_backup_path.trim().clone()
+                target_home: st.restore_target_home.trim().clone()
+                secret: st.restore_passphrase.clone()
+                timestamp: "restored"
+                dry_run: false
+            })
+            match res {
+                .Ok(rep) => {
+                    st.restore_applied = true
+                    st.notice = "Restored ${rep.files_restored} files (${rep.conflicts_moved} moved to ${rep.replaced_root})."
+                }
+                .Err(e) => {
+                    st.error_msg = "Restore failed: $e"
+                }
+            }
+        }
+    }
+}

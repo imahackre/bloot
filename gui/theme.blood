@@ -1,0 +1,93 @@
+namespace bloot_gui
+
+/// Three-tier semantic palette modeled on `withden/blood-ui` tokens, calibrated so
+/// every active text/surface pair exceeds WCAG AA (>= 6.0:1) in both Dark and Light modes.
+pub struct BlootPalette {
+    pub bg: ui.Color
+    pub rail_bg: ui.Color
+    pub surface: ui.Color
+    pub surface_alt: ui.Color
+    pub text: ui.Color
+    pub text_muted: ui.Color
+    pub border: ui.Color
+    pub border_strong: ui.Color
+    pub accent: ui.Color
+    pub accent_fg: ui.Color
+    pub danger: ui.Color
+    pub danger_fg: ui.Color
+    pub danger_soft_bg: ui.Color
+    pub danger_soft_fg: ui.Color
+    pub ok_soft_bg: ui.Color
+    pub ok_soft_fg: ui.Color
+    pub warn_soft_bg: ui.Color
+    pub warn_soft_fg: ui.Color
+    pub info_soft_bg: ui.Color
+    pub info_soft_fg: ui.Color
+    pub scrim: ui.Color
+}
+
+pub fn palette_for(mode: bloot_core.ThemeMode) -> BlootPalette {
+    match mode {
+        .Dark => BlootPalette {
+            bg: ui.Color.from_rgb(0x111318u32, 1.0)
+            rail_bg: ui.Color.from_rgb(0x161A23u32, 1.0)
+            surface: ui.Color.from_rgb(0x1C212Du32, 1.0)
+            surface_alt: ui.Color.from_rgb(0x232938u32, 1.0)
+            text: ui.Color.from_rgb(0xF1F5F9u32, 1.0)
+            text_muted: ui.Color.from_rgb(0xB8C4D4u32, 1.0)
+            border: ui.Color.from_rgb(0x3B4559u32, 1.0)
+            border_strong: ui.Color.from_rgb(0x64748Bu32, 1.0)
+            accent: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            danger: ui.Color.from_rgb(0xB91C1Cu32, 1.0)
+            danger_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            danger_soft_bg: ui.Color.from_rgb(0x3B1519u32, 1.0)
+            danger_soft_fg: ui.Color.from_rgb(0xFCA5A5u32, 1.0)
+            ok_soft_bg: ui.Color.from_rgb(0x113222u32, 1.0)
+            ok_soft_fg: ui.Color.from_rgb(0x86EFACu32, 1.0)
+            warn_soft_bg: ui.Color.from_rgb(0x3A270Bu32, 1.0)
+            warn_soft_fg: ui.Color.from_rgb(0xFCD34Du32, 1.0)
+            info_soft_bg: ui.Color.from_rgb(0x13284Au32, 1.0)
+            info_soft_fg: ui.Color.from_rgb(0x93C5FDu32, 1.0)
+            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.58)
+        }
+        .Light => BlootPalette {
+            bg: ui.Color.from_rgb(0xF4F6F9u32, 1.0)
+            rail_bg: ui.Color.from_rgb(0xE8EDF4u32, 1.0)
+            surface: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            surface_alt: ui.Color.from_rgb(0xF1F5F9u32, 1.0)
+            text: ui.Color.from_rgb(0x0F172Au32, 1.0)
+            text_muted: ui.Color.from_rgb(0x475569u32, 1.0)
+            border: ui.Color.from_rgb(0xCBD5E1u32, 1.0)
+            border_strong: ui.Color.from_rgb(0x64748Bu32, 1.0)
+            accent: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            danger: ui.Color.from_rgb(0xB91C1Cu32, 1.0)
+            danger_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            danger_soft_bg: ui.Color.from_rgb(0xFEE2E2u32, 1.0)
+            danger_soft_fg: ui.Color.from_rgb(0x991B1Bu32, 1.0)
+            ok_soft_bg: ui.Color.from_rgb(0xDCFCE7u32, 1.0)
+            ok_soft_fg: ui.Color.from_rgb(0x166534u32, 1.0)
+            warn_soft_bg: ui.Color.from_rgb(0xFEF3C7u32, 1.0)
+            warn_soft_fg: ui.Color.from_rgb(0x92400Eu32, 1.0)
+            info_soft_bg: ui.Color.from_rgb(0xDBEAFEu32, 1.0)
+            info_soft_fg: ui.Color.from_rgb(0x1E40AFu32, 1.0)
+            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.38)
+        }
+    }
+}
+
+pub fn scale_f32(st: bloot_core.AppState) -> f32 {
+    let clamped = if st.text_scale_pct < 100u32 {
+        100u32
+    } else if st.text_scale_pct > 200u32 {
+        200u32
+    } else {
+        st.text_scale_pct
+    }
+    clamped.to_f32() / 100.0
+}
+
+pub fn font_pt(base: f32, scale: f32) -> f32 {
+    base * scale
+}

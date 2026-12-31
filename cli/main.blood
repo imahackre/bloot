@@ -17,10 +17,11 @@ pub enum CliCommand {
     UsbInit { device_path: str, confirm_basename: str, efi_size_mib: u64, allow_loop_for_test: bool, serial_console: bool }
     UsbInitImage { image_path: str, total_size_mib: u64, efi_size_mib: u64, serial_console: bool }
     AddIso { iso_path: str, efi_mount: str, data_mount: str, expected_sha256: str, serial_console: bool }
+    Tui { home_dir: str, backup_dir: str, start_restore: bool }
 }
 
 pub fn usage() -> str {
-    "bloot 0.1.0-dev (Stage 2) - single-USB Linux backup, bootable ISO, and restore tool\n\nCommands:\n  bloot devices [--allow-loop-device-for-test]                       List block devices and USB safety status\n  bloot init <device> --confirm <name> [OPTIONS]                     Partition verified USB (BLOOT_EFI + BLOOT_DATA) and install GRUB\n  bloot init-image <file.img> [--size-mb N] [--efi-mb N] [--serial]  Build unprivileged bootable GPT USB image for testing\n  bloot add-iso <iso> --efi DIR --data DIR [--sha256 HEX] [--serial] Inspect ISO, verify SHA-256, copy, and update grub.cfg\n  bloot config init [FILE]                                           Write starter bloot.toml (default: bloot.toml)\n  bloot scan [--home DIR] [--config FILE]                            Preview selected files, exclusions, and total size\n  bloot backup <out-dir> [OPTIONS]                                   Stream, compress, encrypt, and write manifest atomically\n  bloot verify <backup-dir> [OPTIONS]                                Drop page cache, decrypt, and verify against manifest\n  bloot restore <backup-dir> [OPTIONS]                               Preview (default) or --apply safe restore into $$HOME\n\nCommon options:\n  --home DIR                   Override source home directory (default: $$HOME)\n  --target DIR                 Override restore target directory (default: $$HOME)\n  --config FILE                Path to bloot.toml configuration\n  --cipher gpg|age             Cipher backend (gpg passphrase default; age reads identity from stdin/env)\n  --passphrase-env VAR         Env var holding passphrase/identity (default: BLOOT_PASSPHRASE)\n  --no-drop-cache              Skip POSIX_FADV_DONTNEED cache drop during verify\n  --dry-run                    Preview restore without writing (default for restore)\n  --apply                      Execute restore after verification\n  --confirm NAME               Exact target device basename required by init (e.g. sdb)\n  --allow-loop-device-for-test Allow /dev/loopN in init/devices (Layer 3 testing only)\n  --serial                     Enable serial console output in generated grub.cfg\n"
+    "bloot 0.1.0-dev (Stage 3) - single-USB Linux backup, bootable ISO, and restore tool\n\nCommands:\n  bloot tui [--home DIR] [--backup-dir DIR] [--restore]              Launch interactive terminal UI (zero GPU/desktop dependencies)\n  bloot devices [--allow-loop-device-for-test]                       List block devices and USB safety status\n  bloot init <device> --confirm <name> [OPTIONS]                     Partition verified USB (BLOOT_EFI + BLOOT_DATA) and install GRUB\n  bloot init-image <file.img> [--size-mb N] [--efi-mb N] [--serial]  Build unprivileged bootable GPT USB image for testing\n  bloot add-iso <iso> --efi DIR --data DIR [--sha256 HEX] [--serial] Inspect ISO, verify SHA-256, copy, and update grub.cfg\n  bloot config init [FILE]                                           Write starter bloot.toml (default: bloot.toml)\n  bloot scan [--home DIR] [--config FILE]                            Preview selected files, exclusions, and total size\n  bloot backup <out-dir> [OPTIONS]                                   Stream, compress, encrypt, and write manifest atomically\n  bloot verify <backup-dir> [OPTIONS]                                Drop page cache, decrypt, and verify against manifest\n  bloot restore <backup-dir> [OPTIONS]                               Preview (default) or --apply safe restore into $$HOME\n\nCommon options:\n  --home DIR                   Override source home directory (default: $$HOME)\n  --target DIR                 Override restore target directory (default: $$HOME)\n  --backup-dir DIR             Initial backup directory for TUI restore mode\n  --restore                    Open TUI directly on the Restore screen\n  --config FILE                Path to bloot.toml configuration\n  --cipher gpg|age             Cipher backend (gpg passphrase default; age reads identity from stdin/env)\n  --passphrase-env VAR         Env var holding passphrase/identity (default: BLOOT_PASSPHRASE)\n  --no-drop-cache              Skip POSIX_FADV_DONTNEED cache drop during verify\n  --dry-run                    Preview restore without writing (default for restore)\n  --apply                      Execute restore after verification\n  --confirm NAME               Exact target device basename required by init (e.g. sdb)\n  --allow-loop-device-for-test Allow /dev/loopN in init/devices (Layer 3 testing only)\n  --serial                     Enable serial console output in generated grub.cfg\n"
 }
 
 priv fn parse_u64_arg(val: str, flag: str) -> u64 fails { CliUsageError } {
@@ -356,6 +357,34 @@ pub fn parse_cli_args(args: Vec<str>) -> CliCommand fails { CliUsageError } {
             serial_console: serial
         }
     }
+    if sub == "tui" {
+        let home_dir = ""
+        let backup_dir = ""
+        let start_restore = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--home" {
+                home_dir = next_flag_val(args, i, "--home")?
+                i += 2u64
+            } else if a == "--backup-dir" {
+                backup_dir = next_flag_val(args, i, "--backup-dir")?
+                i += 2u64
+            } else if a == "--restore" {
+                start_restore = true
+                i += 1u64
+            } else if a == "--help" || a == "-h" {
+                return CliCommand.Help
+            } else {
+                fail CliUsageError { msg: "unknown argument for tui: '$a'" }
+            }
+        }
+        return CliCommand.Tui {
+            home_dir: home_dir
+            backup_dir: backup_dir
+            start_restore: start_restore
+        }
+    }
     fail CliUsageError { msg: "unknown command '$sub' (run 'bloot --help')" }
 }
 
@@ -560,6 +589,7 @@ pub fn execute_with_codec(cmd: CliCommand, work_dir: str) -> str needs { std.sys
             })?
             "ISO added: ${rep.dest_iso_path} (${rep.size_bytes} bytes)\nSHA-256: ${rep.sha256}\nProfile: ${rep.profile}\nGRUB menu updated: ${rep.grub_cfg_path} (${rep.iso_count} ISO(s))\n"
         }
+        CliCommand.Tui { .. } => ""
     }
 }
 
@@ -588,6 +618,18 @@ pub fn main() -> u8 {
                 std.sys.Stdio.eprintln("bloot: $msg")
                 return 2u8
             }
+        }
+        if cmd is CliCommand.Tui { home_dir, backup_dir, start_restore } {
+            let resolved_home = resolve_home(home_dir) catch {
+                e => {
+                    std.sys.Stdio.eprintln("bloot: $e")
+                    return 1u8
+                }
+            }
+            let code = provide { std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, bloot_core.GpgCrypto } {
+                run_live_tui(resolved_home, backup_dir, start_restore)
+            }
+            return if code == 0i32 { 0u8 } else { 1u8 }
         }
         let work_tmp = std.r#test.TempDir.with_prefix("bloot_work_") catch {
             e => {

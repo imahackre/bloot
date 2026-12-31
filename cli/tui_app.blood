@@ -1,0 +1,539 @@
+namespace bloot
+
+@derive(Eq, Show, Copy)
+pub enum TuiField {
+    None
+    EraseConfirm
+    BackupPass
+    BackupConfirm
+    CustomFolder
+    IsoPath
+    IsoSha
+    RestorePath
+    RestoreTarget
+    RestorePass
+}
+
+pub struct TuiState {
+    pub app: bloot_core.AppState
+    pub simulate: bool = false
+    pub active_field: TuiField = .None
+}
+
+pub fn tui_state_new(move app: bloot_core.AppState, simulate: bool) -> TuiState {
+    TuiState {
+        app: move app
+        simulate: simulate
+        active_field: .None
+    }
+}
+
+priv fn safe_btn_label(s: str) -> str {
+    let cleaned = terminal.sanitize(s)
+    bloot_core.truncate_middle(cleaned, 48u64)
+}
+
+priv fn push_ascii_char(s: str, code: u32) -> str {
+    let out = std.text.with_capacity(s.len + 4u64)
+    out.push(s)
+    if std.text.Char.check(code) is .Some(ch) {
+        out.push_char(ch)
+    }
+    out
+}
+
+priv fn pop_last_char(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        return ""
+    }
+    let end = bs.len - 1u64
+    while end > 0u64 && (bs[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+priv fn current_field_text(st: TuiState) -> str {
+    match st.active_field {
+        .None => ""
+        .EraseConfirm => st.app.erase_confirm_input.clone()
+        .BackupPass => st.app.passphrase.clone()
+        .BackupConfirm => st.app.passphrase_confirm.clone()
+        .CustomFolder => st.app.custom_folder_input.clone()
+        .IsoPath => st.app.iso_path.clone()
+        .IsoSha => st.app.iso_expected_sha256.clone()
+        .RestorePath => st.app.restore_backup_path.clone()
+        .RestoreTarget => st.app.restore_target_home.clone()
+        .RestorePass => st.app.restore_passphrase.clone()
+    }
+}
+
+priv fn apply_field_text(mut st: TuiState, next_text: str) {
+    let owned = next_text.clone()
+    let msg: Option<bloot_core.AppMsg> = match st.active_field {
+        .None => .None
+        .EraseConfirm => .Some(.SetEraseConfirmInput { text: owned })
+        .BackupPass => .Some(.SetPassphrase { text: owned })
+        .BackupConfirm => .Some(.SetPassphraseConfirm { text: owned })
+        .CustomFolder => .Some(.SetCustomFolderInput { text: owned })
+        .IsoPath => .Some(.SetIsoPath { text: owned })
+        .IsoSha => .Some(.SetIsoSha256 { text: owned })
+        .RestorePath => .Some(.SetRestoreBackupPath { text: owned })
+        .RestoreTarget => .Some(.SetRestoreTargetHome { text: owned })
+        .RestorePass => .Some(.SetRestorePassphrase { text: owned })
+    }
+    if move msg is .Some(m) {
+        let _ = bloot_core.reduce_app_msg(mut st.app, m)
+    }
+}
+
+priv fn mask_secret(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len == 0u64 {
+        return "(empty)"
+    }
+    let out = std.text.with_capacity(bs.len)
+    for _ in 0u64..bs.len {
+        out.push("*")
+    }
+    out
+}
+
+priv fn step_badge(done: bool, active: bool) -> str {
+    if done { "[OK]" } else if active { "[>>]" } else { "[  ]" }
+}
+
+priv fn verify_tag(s: bloot_core.VerifyCheckState) -> str {
+    match s {
+        .Pending => "[PENDING]"
+        .Passed => "[PASS]"
+        .Failed => "[FAIL]"
+    }
+}
+
+priv fn draw_rail_wide(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.col_keyed("rail",
+        width: .fixed(22u16),
+        height: .Fill,
+        background: th.raised,
+        border: .Single,
+        border_color: th.border,
+        padding: .xy(1u8, 0u8),
+        gap: 0u8,
+    ) { v =>
+        v.text("bloot TUI", foreground: th.title.foreground, bold: true)
+        v.divider()
+        let is_prep = st.app.mode is .Prepare
+        v.button("mode_prepare", if is_prep { "> Prepare USB" } else { "  Prepare USB" }, .SetMode { mode: .Prepare },
+            width: .Fill,
+            emphasis: if is_prep { .Primary } else { .Secondary },
+        )
+        v.button("mode_restore", if !is_prep { "> Restore OS" } else { "  Restore OS" }, .SetMode { mode: .Restore },
+            width: .Fill,
+            emphasis: if !is_prep { .Primary } else { .Secondary },
+        )
+        v.divider()
+        if is_prep {
+            let s1 = "${step_badge(st.app.usb_prepared, st.app.step is .Drive)} 1. Drive"
+            let s2 = "${step_badge(st.app.backup_done, st.app.step is .Backup)} 2. Backup"
+            let s3 = "${step_badge(st.app.iso_added, st.app.step is .AddIso)} 3. Add ISO"
+            let s4 = "${step_badge(st.app.verified_done, st.app.step is .Verify)} 4. Verify"
+            v.button("step_drive", s1, .SetStep { step: .Drive }, width: .Fill)
+            v.button("step_backup", s2, .SetStep { step: .Backup }, width: .Fill)
+            v.button("step_iso", s3, .SetStep { step: .AddIso }, width: .Fill)
+            v.button("step_verify", s4, .SetStep { step: .Verify }, width: .Fill)
+        } else {
+            v.text("Single-screen", foreground: th.quiet.foreground)
+            v.text("safe restore", foreground: th.quiet.foreground)
+        }
+        v.spacer(.Fill, .Fill)
+        v.button("btn_theme", "Theme", .ToggleTheme, width: .Fill)
+        v.button("btn_quit", "Quit (q)", .Quit, width: .Fill)
+    }
+}
+
+priv fn draw_topbar_compact(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.col_keyed("topbar",
+        width: .Fill,
+        height: .Hug,
+        background: th.raised,
+        border: .Single,
+        border_color: th.border,
+        padding: .x(1u8),
+    ) { v =>
+        let is_prep = st.app.mode is .Prepare
+        v.row_keyed("mode_row", width: .Fill, height: .Hug, gap: 1u8) { v =>
+            v.button("mode_prepare", if is_prep { "[Prepare]" } else { "Prepare" }, .SetMode { mode: .Prepare })
+            v.button("mode_restore", if !is_prep { "[Restore]" } else { "Restore" }, .SetMode { mode: .Restore })
+            v.button("btn_quit", "Quit", .Quit)
+        }
+        if is_prep {
+            v.row_keyed("step_row", width: .Fill, height: .Hug, gap: 1u8) { v =>
+                v.button("step_drive", "1:Drive", .SetStep { step: .Drive })
+                v.button("step_backup", "2:Backup", .SetStep { step: .Backup })
+                v.button("step_iso", "3:ISO", .SetStep { step: .AddIso })
+                v.button("step_verify", "4:Verify", .SetStep { step: .Verify })
+            }
+        }
+    }
+}
+
+priv fn draw_drive_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.text("Step 1: Select Removable USB Drive", foreground: th.title.foreground, bold: true)
+    v.text("Internal and system disks are locked and cannot be selected.", foreground: th.quiet.foreground)
+    if st.app.devices.is_empty() {
+        v.text("No removable USB drives detected. Plug in a USB drive and refresh.", foreground: th.warn.foreground)
+    } else {
+        for i in 0u64..st.app.devices.len() {
+            let cand = st.app.devices[i]
+            let size_s = bloot_core.format_bytes(cand.device.size)
+            let safe_model = terminal.sanitize(cand.device.model)
+            let safe_serial = terminal.sanitize(cand.device.serial)
+            let safe_path = terminal.sanitize(cand.device.path)
+            if cand.eligible {
+                let selected = st.app.selected_device_path == cand.device.path
+                let prefix = if selected { "[SELECTED]" } else { "[USB]" }
+                let btn_lbl = safe_btn_label("$prefix $safe_path $safe_model ($size_s)")
+                v.button("dev_${i}", btn_lbl, .SelectDevice { path: cand.device.path.clone() },
+                    width: .Fill,
+                    emphasis: if selected { .Primary } else { .Secondary },
+                )
+                v.text_untrusted("  Bus: ${cand.device.tran}  Serial: $safe_serial", foreground: th.quiet.foreground)
+            } else {
+                let reason_lbl = match cand.refusal {
+                    .Some(r) => bloot_core.refusal_short_label(r)
+                    .None => "Locked"
+                }
+                v.text_untrusted("[LOCKED: $reason_lbl] $safe_path $safe_model ($size_s)", foreground: th.faint.foreground)
+            }
+        }
+    }
+    let can_open = bloot_core.selected_device_is_eligible(st.app)
+    v.row_keyed("drive_actions", width: .Fill, height: .Hug, gap: 1u8) { v =>
+        v.button("btn_refresh", "Refresh Drives", .RefreshDevices)
+        v.button("btn_erase_open", "Erase and Prepare USB", .OpenEraseModal,
+            disabled: !can_open,
+            foreground: if can_open { th.danger.foreground } else { th.faint.foreground },
+        )
+    }
+}
+
+priv fn draw_backup_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.text("Step 2: Select Home Folders & Encrypt", foreground: th.title.foreground, bold: true)
+    let sel_bytes = bloot_core.selected_backup_bytes(st.app)
+    let fits = bloot_core.backup_fits_usb(st.app)
+    let space_line = "Selected: ${bloot_core.format_bytes(sel_bytes)} / USB Free: ${bloot_core.format_bytes(st.app.usb_free_bytes)}"
+    v.text(space_line, foreground: if fits { th.ok.foreground } else { th.danger.foreground })
+    let pm = (bloot_core.backup_space_ratio(st.app) * 1000.0).to_u16()
+    v.progress(width: .Fill, permille: pm, foreground: if fits { th.accent.foreground } else { th.danger.foreground })
+
+    for i in 0u64..st.app.folders.len() {
+        let f = st.app.folders[i]
+        let mark = if f.enabled { "[x]" } else { "[ ]" }
+        let lbl = safe_btn_label("$mark ${f.label} (${bloot_core.format_bytes(f.size_bytes)})")
+        v.button("folder_${i}", lbl, .ToggleFolder { key: f.key.clone() }, width: .Fill)
+    }
+
+    if !st.app.scan_preview_paths.is_empty() {
+        v.text("Scan preview (sanitized):", foreground: th.quiet.foreground)
+        let lim = if st.app.scan_preview_paths.len() < 4u64 { st.app.scan_preview_paths.len() } else { 4u64 }
+        for i in 0u64..lim {
+            let p = bloot_core.truncate_middle(st.app.scan_preview_paths[i], 58u64)
+            v.text_untrusted("  - $p", foreground: th.text.foreground)
+        }
+    }
+
+    let (pass_ok, pass_msg) = bloot_core.passphrase_validation(st.app)
+    let cipher_lbl = match st.app.cipher {
+        .Gpg => "Cipher: GPG AES-256"
+        .Age => "Cipher: age"
+    }
+    v.text("Passphrase: ${mask_secret(st.app.passphrase)} | Confirm: ${mask_secret(st.app.passphrase_confirm)}", foreground: th.text.foreground)
+    v.text(pass_msg, foreground: if pass_ok { th.ok.foreground } else { th.warn.foreground })
+
+    if st.app.backup_running || st.app.backup_done {
+        let pct_pm = (st.app.backup_progress_pct * 10u32).to_u16()
+        v.progress(width: .Fill, permille: pct_pm, foreground: th.ok.foreground)
+        let shown = bloot_core.truncate_middle(st.app.backup_progress_path, 56u64)
+        v.text_untrusted("Progress ${st.app.backup_progress_pct}%: $shown", foreground: th.quiet.foreground)
+    }
+
+    let can_run = bloot_core.can_start_backup(st.app)
+    v.row_keyed("backup_actions", width: .Fill, height: .Hug, gap: 1u8) { v =>
+        v.button("btn_cipher", cipher_lbl, .ToggleCipher)
+        v.button("btn_start_backup", "Start Backup", .StartBackup, disabled: !can_run, emphasis: .Primary)
+        if st.app.backup_running {
+            v.button("btn_cancel_backup", "Cancel", .CancelBackup, foreground: th.danger.foreground)
+        }
+    }
+}
+
+priv fn draw_iso_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.text("Step 3: Add Bootable Linux ISO", foreground: th.title.foreground, bold: true)
+    let shown_iso = bloot_core.truncate_middle(st.app.iso_path, 56u64)
+    v.text_untrusted("ISO path: $shown_iso", foreground: th.text.foreground)
+    let sha_txt = if st.app.iso_expected_sha256.is_empty() { "(optional)" } else { bloot_core.truncate_middle(st.app.iso_expected_sha256, 40u64) }
+    v.text_untrusted("Expected SHA-256: $sha_txt", foreground: th.quiet.foreground)
+    v.text("Remaining USB space: ${bloot_core.format_bytes(bloot_core.usb_remaining_after_backup(st.app))}", foreground: th.quiet.foreground)
+
+    match st.app.iso_status {
+        .Empty => v.text("[INFO] Inspect ISO to verify boot profile before copying.", foreground: th.quiet.foreground)
+        .Supported { profile_label, iso_name, size_bytes, .. } => {
+            v.text_untrusted("[SUPPORTED] $iso_name (${bloot_core.format_bytes(size_bytes)})", foreground: th.ok.foreground)
+            v.text_untrusted("  Boot profile: $profile_label", foreground: th.ok.foreground)
+        }
+        .Unsupported { reason } => {
+            v.text_untrusted("[UNSUPPORTED] $reason", foreground: th.danger.foreground)
+        }
+        .ShaMismatch { expected, actual } => {
+            v.text_untrusted("[SHA MISMATCH] expected $expected got $actual", foreground: th.danger.foreground)
+        }
+    }
+
+    let can_copy = bloot_core.can_add_iso(st.app)
+    v.row_keyed("iso_actions", width: .Fill, height: .Hug, gap: 1u8) { v =>
+        v.button("btn_inspect_iso", "Inspect ISO", .InspectIso)
+        v.button("btn_add_iso", "Add ISO to USB", .ApplyAddIso, disabled: !can_copy, emphasis: .Primary)
+    }
+}
+
+priv fn draw_verify_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.text("Step 4: Replug & Verify Physical USB", foreground: th.title.foreground, bold: true)
+    v.text("1. Unmount and unplug the USB for 5 seconds, then plug it back in.", foreground: th.warn.foreground)
+    v.text("2. Run full verification to confirm data was written to flash, not RAM cache.", foreground: th.quiet.foreground)
+    v.text("${verify_tag(st.app.verify_manifest)} Decrypt archive and verify manifest.txt", foreground: th.text.foreground)
+    v.text("${verify_tag(st.app.verify_iso)} Verify ISO SHA-256 checksum", foreground: th.text.foreground)
+    v.text("${verify_tag(st.app.verify_grub)} Validate grub.cfg syntax", foreground: th.text.foreground)
+    v.text("[3-2-1 REMINDER] Keep one encrypted copy off this USB before wiping.", foreground: th.accent.foreground)
+    v.button("btn_run_verify", "Run Full Verification", .RunVerify, emphasis: .Primary)
+}
+
+priv fn draw_restore_screen(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    v.text("Restore Backup to Fresh OS", foreground: th.title.foreground, bold: true)
+    v.text_untrusted("Backup dir: ${bloot_core.truncate_middle(st.app.restore_backup_path, 52u64)}", foreground: th.text.foreground)
+    v.text_untrusted("Target home: ${bloot_core.truncate_middle(st.app.restore_target_home, 52u64)}", foreground: th.text.foreground)
+    v.text("Passphrase: ${mask_secret(st.app.restore_passphrase)}", foreground: th.text.foreground)
+
+    if st.app.restore_preview_done {
+        v.text(
+            "[PREVIEW READY] New: ${st.app.restore_new_count} | Conflicts -> ~/bloodboot-replaced: ${st.app.restore_conflict_count} | .ssh fixes: ${st.app.restore_ssh_count}",
+            foreground: th.ok.foreground,
+        )
+        let lim = if st.app.restore_preview_rows.len() < 6u64 { st.app.restore_preview_rows.len() } else { 6u64 }
+        for i in 0u64..lim {
+            let row = st.app.restore_preview_rows[i]
+            let p = bloot_core.truncate_middle(row.rel_path, 40u64)
+            v.text_untrusted("  [${row.action_tag}] $p", foreground: th.text.foreground)
+        }
+    } else {
+        v.text("[REQUIRED] Run Dry-Run Preview before enabling Restore Files to Home.", foreground: th.warn.foreground)
+    }
+
+    let can_restore = bloot_core.can_apply_restore(st.app)
+    v.row_keyed("restore_actions", width: .Fill, height: .Hug, gap: 1u8) { v =>
+        v.button("btn_restore_preview", "Dry-Run Preview", .RunRestorePreview, emphasis: .Primary)
+        v.button("btn_restore_apply", "Restore Files to Home", .RunRestoreApply, disabled: !can_restore)
+    }
+}
+
+priv fn draw_erase_modal(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    if !st.app.erase_modal_open {
+        return
+    }
+    let th = v.theme()
+    let vw = v.cols
+    let modal_w: u16 = if vw > 58u16 { 54u16 } else if vw > 4u16 { vw - 4u16 } else { vw }
+    let unlocked = bloot_core.can_confirm_erase(st.app)
+    v.overlay("erase_modal",
+        width: .fixed(modal_w),
+        height: .Hug,
+        background: th.overlay,
+        border: .Rounded,
+        border_color: th.danger.foreground,
+        padding: .xy(1u8, 1u8),
+        gap: 0u8,
+        backdrop: true,
+        trap_focus: true,
+    ) { v =>
+        v.text("Confirm Erase and Prepare USB", foreground: th.danger.foreground, bold: true)
+        v.text_untrusted("Target: ${st.app.selected_device_path} (basename: ${st.app.selected_device_name})", foreground: th.text.foreground)
+        v.text("All data on this USB will be erased.", foreground: th.warn.foreground)
+        v.text_untrusted("Type exact basename '${st.app.selected_device_name}': ${st.app.erase_confirm_input}", foreground: th.text.foreground)
+        if !unlocked {
+            v.text("[LOCKED] Type exact basename to unlock erase.", foreground: th.quiet.foreground)
+        } else {
+            v.text("[UNLOCKED] Ready to partition BLOOT_EFI + BLOOT_DATA.", foreground: th.ok.foreground)
+        }
+        v.row_keyed("modal_actions", width: .Fill, height: .Hug, gap: 1u8) { v =>
+            v.button("modal_cancel", "Cancel (Esc)", .CloseEraseModal)
+            v.button("modal_confirm", "Confirm Erase", .ConfirmErase,
+                disabled: !unlocked,
+                foreground: if unlocked { th.danger.foreground } else { th.faint.foreground },
+            )
+        }
+    }
+}
+
+pub fn draw_tui(mut st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
+    let th = v.theme()
+    let wide = v.cols >= 84u16
+    if wide {
+        v.row_keyed("root_wide", width: .Fill, height: .Fill, background: th.base) { v =>
+            draw_rail_wide(st, mut v)
+            v.scroll("main_scroll", width: .Fill, height: .Fill, padding: .xy(1u8, 0u8)) { v =>
+                if !st.app.error_msg.is_empty() {
+                    v.text_untrusted("[ERROR] ${st.app.error_msg}", foreground: th.danger.foreground, bold: true)
+                } else if !st.app.notice.is_empty() {
+                    v.text_untrusted("[STATUS] ${st.app.notice}", foreground: th.accent.foreground)
+                }
+                match st.app.mode {
+                    .Prepare => match st.app.step {
+                        .Drive => draw_drive_step(st, mut v)
+                        .Backup => draw_backup_step(st, mut v)
+                        .AddIso => draw_iso_step(st, mut v)
+                        .Verify => draw_verify_step(st, mut v)
+                    }
+                    .Restore => draw_restore_screen(st, mut v)
+                }
+            }
+        }
+    } else {
+        v.col_keyed("root_compact", width: .Fill, height: .Fill, background: th.base) { v =>
+            draw_topbar_compact(st, mut v)
+            v.scroll("main_scroll", width: .Fill, height: .Fill, padding: .xy(1u8, 0u8)) { v =>
+                if !st.app.error_msg.is_empty() {
+                    v.text_untrusted("[ERROR] ${st.app.error_msg}", foreground: th.danger.foreground, bold: true)
+                } else if !st.app.notice.is_empty() {
+                    v.text_untrusted("[STATUS] ${st.app.notice}", foreground: th.accent.foreground)
+                }
+                match st.app.mode {
+                    .Prepare => match st.app.step {
+                        .Drive => draw_drive_step(st, mut v)
+                        .Backup => draw_backup_step(st, mut v)
+                        .AddIso => draw_iso_step(st, mut v)
+                        .Verify => draw_verify_step(st, mut v)
+                    }
+                    .Restore => draw_restore_screen(st, mut v)
+                }
+            }
+        }
+    }
+    draw_erase_modal(st, mut v)
+}
+
+priv fn sync_active_field_after_msg(mut st: TuiState) {
+    if st.app.erase_modal_open {
+        st.active_field = .EraseConfirm
+    } else if st.active_field is .EraseConfirm {
+        st.active_field = .None
+    }
+}
+
+fn on_tui_msg_sim(mut st: TuiState, move msg: bloot_core.AppMsg) -> tui.Action {
+    let eff = bloot_core.reduce_app_msg(mut st.app, msg)
+    sync_active_field_after_msg(mut st)
+    if eff is .QuitApp {
+        return .Quit
+    }
+    bloot_core.apply_simulated_effect(mut st.app, eff)
+    sync_active_field_after_msg(mut st)
+    .Redraw
+}
+
+pub fn on_tui_msg_live(mut st: TuiState, move msg: bloot_core.AppMsg) -> tui.Action needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.CryptoCodec, bloot_core.FileModes } {
+    if st.simulate {
+        return on_tui_msg_sim(mut st, move msg)
+    }
+    let eff = bloot_core.reduce_app_msg(mut st.app, msg)
+    sync_active_field_after_msg(mut st)
+    if eff is .QuitApp {
+        return .Quit
+    }
+    bloot_core.execute_live_effect(mut st.app, eff)
+    sync_active_field_after_msg(mut st)
+    .Redraw
+}
+
+pub fn on_tui_event(mut st: TuiState, ev: terminal.Event, _raw: [u8]) -> tui.Action {
+    match ev {
+        terminal.Event.Key { code, mods, kind } => {
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if code == terminal.KEY_ESCAPE {
+                if st.app.erase_modal_open {
+                    let _ = bloot_core.reduce_app_msg(mut st.app, .CloseEraseModal)
+                    st.active_field = .None
+                    return .Redraw
+                }
+                if !(st.active_field is .None) {
+                    st.active_field = .None
+                    return .Redraw
+                }
+                return .None
+            }
+            // Bare Enter in the erase modal is never bound to destructive erase.
+            if code == terminal.KEY_ENTER && st.app.erase_modal_open {
+                return .None
+            }
+            if !(st.active_field is .None) {
+                if code == terminal.KEY_BACKSPACE {
+                    let cur = current_field_text(st)
+                    apply_field_text(mut st, pop_last_char(cur))
+                    return .Redraw
+                }
+                if mods == 0u8 && code >= 32u32 && code <= 126u32 {
+                    let cur = current_field_text(st)
+                    apply_field_text(mut st, push_ascii_char(cur, code))
+                    return .Redraw
+                }
+                return .None
+            }
+            if mods == 0u8 && (code == 113u32 || code == 81u32) {
+                return .Quit
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn run_live_tui(home_dir: str, backup_dir: str, start_restore: bool) -> i32 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys, bloot_core.CryptoCodec, bloot_core.FileModes } {
+    let app = bloot_core.default_app_state(home_dir)
+    if !backup_dir.is_empty() {
+        app.restore_backup_path = backup_dir.clone()
+    }
+    if start_restore {
+        app.mode = .Restore
+    }
+    bloot_core.execute_live_effect(mut app, .RefreshDevices)
+    let st = tui_state_new(move app, false)
+    let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
+    let cfg = tui.RunConfig { title: "bloot TUI" }
+    let rt = tui.Runtime.new<bloot_core.AppMsg>(100u16, 30u16, ui.tokens.Theme.Dark, caps, cfg)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx_ch = std.sync.Channel.new<bloot_core.AppMsg>(16u64)
+    defer {
+        rx_ch.close()
+        let _ = std.sync.Channel.into_vec(move rx_ch)
+    }
+    tui.run(
+        mut rt,
+        mut st,
+        cfg,
+        wch,
+        rx_ch,
+        |mut s, mut v| draw_tui(mut s, mut v),
+        |mut s, move m| on_tui_msg_live(mut s, move m),
+        |mut s, ev, raw| on_tui_event(mut s, ev, raw),
+    )
+}

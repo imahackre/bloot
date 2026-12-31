@@ -1,0 +1,90 @@
+namespace bloot_core
+
+test "ui_state: erase confirmation lock requires eligible USB and exact basename" {
+    let st = sample_test_state()
+    // Locked internal NVMe drive cannot be selected.
+    let eff0 = reduce_app_msg(mut st, .SelectDevice { path: "/dev/nvme0n1" })
+    assert(eff0 is .None)
+    assert(st.selected_device_name.is_empty())
+    assert(!st.error_msg.is_empty())
+
+    // Opening modal without an eligible USB is refused.
+    let _ = reduce_app_msg(mut st, .OpenEraseModal)
+    assert(!st.erase_modal_open)
+
+    // Select eligible USB sdb.
+    let _ = reduce_app_msg(mut st, .SelectDevice { path: "/dev/sdb" })
+    assert(st.selected_device_name == "sdb")
+    assert(selected_device_is_eligible(st))
+
+    // Open modal -> disabled until exact match.
+    let _ = reduce_app_msg(mut st, .OpenEraseModal)
+    assert(st.erase_modal_open)
+    assert(!can_confirm_erase(st))
+
+    let _ = reduce_app_msg(mut st, .SetEraseConfirmInput { text: "sda" })
+    assert(!can_confirm_erase(st))
+    assert(reduce_app_msg(mut st, .ConfirmErase) is .None)
+
+    // Escape / close clears input.
+    let _ = reduce_app_msg(mut st, .CloseEraseModal)
+    assert(!st.erase_modal_open)
+    assert(st.erase_confirm_input.is_empty())
+
+    // Reopen and type exact basename.
+    let _ = reduce_app_msg(mut st, .OpenEraseModal)
+    let _ = reduce_app_msg(mut st, .SetEraseConfirmInput { text: "sdb" })
+    assert(can_confirm_erase(st))
+    let eff = reduce_app_msg(mut st, .ConfirmErase)
+    assert(eff is .RunUsbInit { .. })
+    apply_simulated_effect(mut st, eff)
+    assert(st.usb_prepared)
+    assert(st.step is .Backup)
+}
+
+test "ui_state: restore dry-run gate resets on input change and verify invalidates on backup" {
+    let st = sample_test_state()
+    st.mode = .Restore
+    assert(!can_apply_restore(st))
+    let _ = reduce_app_msg(mut st, .SetRestorePassphrase { text: "correct-horse-battery" })
+    assert(!can_apply_restore(st))
+    let eff_apply_early = reduce_app_msg(mut st, .RunRestoreApply)
+    assert(eff_apply_early is .None)
+
+    let eff_prev = reduce_app_msg(mut st, .RunRestorePreview)
+    assert(eff_prev is .RunRestorePreview)
+    apply_simulated_effect(mut st, eff_prev)
+    assert(st.restore_preview_done)
+    assert(can_apply_restore(st))
+
+    // Changing passphrase invalidates the dry-run preview.
+    let _ = reduce_app_msg(mut st, .SetRestorePassphrase { text: "different-passphrase" })
+    assert(!st.restore_preview_done)
+    assert(!can_apply_restore(st))
+
+    // Verify invalidation after new backup.
+    let _ = reduce_app_msg(mut st, .SetStep { step: .Verify })
+    apply_simulated_effect(mut st, .RunVerify)
+    assert(st.verified_done)
+    let _ = reduce_app_msg(mut st, .SetPassphrase { text: "strong-passphrase-1" })
+    let _ = reduce_app_msg(mut st, .SetPassphraseConfirm { text: "strong-passphrase-1" })
+    let eff_b = reduce_app_msg(mut st, .StartBackup)
+    assert(eff_b is .RunBackup)
+    apply_simulated_effect(mut st, eff_b)
+    assert(st.backup_done)
+    assert(!st.verified_done)
+}
+
+test "ui_state: format_bytes and truncate_middle produce bounded clean strings" {
+    assert(format_bytes(512u64) == "512 B")
+    assert(format_bytes(4096u64) == "4 KiB")
+    assert(format_bytes(2_097_152u64) == "2.0 MiB")
+    assert(format_bytes(1_610_612_736u64) == "1.5 GiB")
+
+    let short = truncate_middle("Documents/a.txt", 30u64)
+    assert(short == "Documents/a.txt")
+    let long = truncate_middle("/home/sire/Projects/very/deep/nested/folder/important_file.blood", 28u64)
+    assert(long.len <= 28u64)
+    assert(long.contains("..."))
+    assert(long.ends_with(".blood"))
+}

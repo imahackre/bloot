@@ -1,0 +1,239 @@
+namespace bloot
+
+priv fn assert_tui_clean_frame(mut app: tui.TestApp<bloot_core.AppMsg>, mut st: TuiState, label: str) {
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+    let issues = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    if !issues.is_empty() {
+        let first = issues[0u64]
+        dbg("tui.lint_layout failed on $label: node=${first.node} ${first.message}")
+        assert false
+    }
+}
+
+priv fn dispatch_tui_key(mut app: tui.TestApp<bloot_core.AppMsg>, mut st: TuiState, code: u32, mods: u8) {
+    if app.press(code, mods) is .Some(ix) {
+        if app.rt.msg_at(ix) is .Some(m) {
+            let _ = on_tui_msg_sim(mut st, move m)
+        }
+    } else {
+        let ev = terminal.Event.Key { code: code, mods: mods, kind: terminal.KEY_PRESS }
+        let empty: [u8] = []
+        let _ = on_tui_event(mut st, ev, empty)
+    }
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+}
+
+priv fn click_tui_button(mut app: tui.TestApp<bloot_core.AppMsg>, mut st: TuiState, id: tui.Id) -> bool {
+    let .Some(r) = app.rt.node_rect(id) else { return false }
+    if r.w == 0u16 || r.h == 0u16 {
+        return false
+    }
+    if app.click(r.x, r.y) is .Some(ix) {
+        if app.rt.msg_at(ix) is .Some(m) {
+            let _ = on_tui_msg_sim(mut st, move m)
+            let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+            return true
+        }
+    }
+    false
+}
+
+test "tui: Layer 1 layout lint passes across all steps, modal, empty, error, and narrow/mono viewports" {
+    let sizes: Vec<(u16, u16)> = [(100u16, 32u16), (72u16, 24u16)]
+    for sz in sizes {
+        let app = tui.TestApp.new<bloot_core.AppMsg>(sz.0, sz.1)
+
+        // 1. Drive step with locked internal + eligible USB
+        let st = tui_state_new(bloot_core.sample_test_state(), true)
+        assert_tui_clean_frame(mut app, mut st, "drive_${sz.0}x${sz.1}")
+
+        // 2. Drive step empty state
+        let st_empty = tui_state_new(bloot_core.default_app_state("/home/demo"), true)
+        assert_tui_clean_frame(mut app, mut st_empty, "drive_empty_${sz.0}x${sz.1}")
+
+        // 3. Erase modal (locked)
+        let _ = on_tui_msg_sim(mut st, .SelectDevice { path: "/dev/sdb" })
+        let _ = on_tui_msg_sim(mut st, .OpenEraseModal)
+        assert_tui_clean_frame(mut app, mut st, "erase_modal_locked_${sz.0}x${sz.1}")
+
+        // 4. Erase modal (unlocked)
+        let _ = on_tui_msg_sim(mut st, .SetEraseConfirmInput { text: "sdb" })
+        assert_tui_clean_frame(mut app, mut st, "erase_modal_unlocked_${sz.0}x${sz.1}")
+
+        // 5. Backup step with error banner and progress
+        let _ = on_tui_msg_sim(mut st, .CloseEraseModal)
+        let _ = on_tui_msg_sim(mut st, .SetStep { step: .Backup })
+        st.app.error_msg = "Simulated backup warning for layout test"
+        st.app.backup_running = true
+        st.app.backup_progress_pct = 42u32
+        st.app.backup_progress_path = "/home/demo/Projects/bloot/deep/nested/backup_archive.tar.zst"
+        assert_tui_clean_frame(mut app, mut st, "backup_${sz.0}x${sz.1}")
+
+        // 6. Add ISO step (supported + unsupported)
+        let _ = on_tui_msg_sim(mut st, .SetStep { step: .AddIso })
+        let _ = on_tui_msg_sim(mut st, .InspectIso)
+        assert_tui_clean_frame(mut app, mut st, "iso_supported_${sz.0}x${sz.1}")
+        st.app.iso_status = .Unsupported { reason: "No loopback.cfg detected" }
+        assert_tui_clean_frame(mut app, mut st, "iso_unsupported_${sz.0}x${sz.1}")
+
+        // 7. Verify step
+        let _ = on_tui_msg_sim(mut st, .SetStep { step: .Verify })
+        assert_tui_clean_frame(mut app, mut st, "verify_${sz.0}x${sz.1}")
+
+        // 8. Restore screen pre-preview and post-preview
+        let _ = on_tui_msg_sim(mut st, .SetMode { mode: .Restore })
+        assert_tui_clean_frame(mut app, mut st, "restore_pre_${sz.0}x${sz.1}")
+        let _ = on_tui_msg_sim(mut st, .SetRestorePassphrase { text: "correct-horse-battery" })
+        let _ = on_tui_msg_sim(mut st, .RunRestorePreview)
+        assert_tui_clean_frame(mut app, mut st, "restore_post_${sz.0}x${sz.1}")
+    }
+
+    // Monochrome dumb-terminal fallback check
+    let mono = tui.TestApp.new_mono<bloot_core.AppMsg>(80u16, 24u16)
+    let st_mono = tui_state_new(bloot_core.sample_test_state(), true)
+    assert_tui_clean_frame(mut mono, mut st_mono, "mono_80x24")
+}
+
+test "tui: Layer 1 erase confirmation safety lock ignores wrong input and bare Enter, cancels on Esc" {
+    let app = tui.TestApp.new<bloot_core.AppMsg>(100u16, 32u16)
+    let st = tui_state_new(bloot_core.sample_test_state(), true)
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+
+    // Locked internal drive is displayed as locked and cannot be selected.
+    assert(app.contains("[LOCKED:"))
+    assert(app.contains("/dev/nvme0n1"))
+    let _ = on_tui_msg_sim(mut st, .SelectDevice { path: "/dev/nvme0n1" })
+    assert(st.app.selected_device_name.is_empty())
+
+    // Select eligible USB sdb and open Erase modal.
+    let _ = on_tui_msg_sim(mut st, .SelectDevice { path: "/dev/sdb" })
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+    let _ = on_tui_msg_sim(mut st, .OpenEraseModal)
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+    assert(st.app.erase_modal_open)
+    assert(app.contains("[LOCKED] Type exact basename"))
+
+    // Confirm button is disabled; clicking it must do nothing.
+    let confirm_id = tui.Id.root().child("erase_modal").child("modal_actions").child("modal_confirm")
+    let clicked_early = click_tui_button(mut app, mut st, confirm_id)
+    assert(!clicked_early)
+    assert(!st.app.usb_prepared)
+
+    // Type wrong basename "sda" via keyboard -> still locked.
+    dispatch_tui_key(mut app, mut st, 115u32, 0u8) // 's'
+    dispatch_tui_key(mut app, mut st, 100u32, 0u8) // 'd'
+    dispatch_tui_key(mut app, mut st, 97u32, 0u8)  // 'a'
+    assert(st.app.erase_confirm_input == "sda")
+    assert(!bloot_core.can_confirm_erase(st.app))
+
+    // Press Esc -> closes modal and clears input.
+    dispatch_tui_key(mut app, mut st, terminal.KEY_ESCAPE, 0u8)
+    assert(!st.app.erase_modal_open)
+    assert(st.app.erase_confirm_input.is_empty())
+
+    // Reopen modal, type exact "sdb", press bare Enter -> must NOT erase (default focus is safe Cancel)!
+    let _ = on_tui_msg_sim(mut st, .OpenEraseModal)
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+    dispatch_tui_key(mut app, mut st, 115u32, 0u8) // 's'
+    dispatch_tui_key(mut app, mut st, 100u32, 0u8) // 'd'
+    dispatch_tui_key(mut app, mut st, 98u32, 0u8)  // 'b'
+    assert(bloot_core.can_confirm_erase(st.app))
+    dispatch_tui_key(mut app, mut st, terminal.KEY_ENTER, 0u8)
+    assert(!st.app.usb_prepared)
+
+    // Reopen modal, type exact "sdb", and explicitly activate Confirm Erase -> succeeds.
+    if !st.app.erase_modal_open {
+        let _ = on_tui_msg_sim(mut st, .OpenEraseModal)
+        let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+        dispatch_tui_key(mut app, mut st, 115u32, 0u8) // 's'
+        dispatch_tui_key(mut app, mut st, 100u32, 0u8) // 'd'
+        dispatch_tui_key(mut app, mut st, 98u32, 0u8)  // 'b'
+    }
+    let clicked_ok = click_tui_button(mut app, mut st, confirm_id)
+    assert(clicked_ok)
+    assert(st.app.usb_prepared)
+    assert(!st.app.erase_modal_open)
+    assert(st.app.step is .Backup)
+}
+
+test "tui: Layer 1 keyboard Prepare and Restore flows enforce Dry-Run Preview gate" {
+    let app = tui.TestApp.new<bloot_core.AppMsg>(100u16, 32u16)
+    let st = tui_state_new(bloot_core.sample_test_state(), true)
+    let _ = on_tui_msg_sim(mut st, .SetStep { step: .Backup })
+    let _ = on_tui_msg_sim(mut st, .SetPassphrase { text: "my-strong-passphrase" })
+    let _ = on_tui_msg_sim(mut st, .SetPassphraseConfirm { text: "my-strong-passphrase" })
+    let _ = on_tui_msg_sim(mut st, .StartBackup)
+    assert(st.app.backup_done)
+
+    let _ = on_tui_msg_sim(mut st, .SetStep { step: .AddIso })
+    let _ = on_tui_msg_sim(mut st, .InspectIso)
+    let _ = on_tui_msg_sim(mut st, .ApplyAddIso)
+    assert(st.app.iso_added)
+
+    let _ = on_tui_msg_sim(mut st, .SetStep { step: .Verify })
+    let _ = on_tui_msg_sim(mut st, .RunVerify)
+    assert(st.app.verified_done)
+
+    // Switch to Restore mode: Apply button is disabled before Dry-Run Preview.
+    let _ = on_tui_msg_sim(mut st, .SetMode { mode: .Restore })
+    let _ = on_tui_msg_sim(mut st, .SetRestorePassphrase { text: "my-strong-passphrase" })
+    let _ = app.draw(|mut v| draw_tui(mut st, mut v))
+    let apply_id = tui.Id.root().child("root_wide").child("main_scroll").child("restore_actions").child("btn_restore_apply")
+    let clicked_early = click_tui_button(mut app, mut st, apply_id)
+    assert(!clicked_early)
+    assert(!st.app.restore_applied)
+
+    // Run Dry-Run Preview, then Restore Files to Home succeeds.
+    let prev_id = tui.Id.root().child("root_wide").child("main_scroll").child("restore_actions").child("btn_restore_preview")
+    let clicked_prev = click_tui_button(mut app, mut st, prev_id)
+    assert(clicked_prev)
+    assert(st.app.restore_preview_done)
+    assert(app.contains("[PREVIEW READY]"))
+
+    let clicked_apply = click_tui_button(mut app, mut st, apply_id)
+    assert(clicked_apply)
+    assert(st.app.restore_applied)
+}
+
+test "tui: Layer 1 raw ANSI/OSC/CR/BiDi escape sequences in filenames are neutralized" {
+    let csi_name = "docs/\x1b[31mRED_ATTACK\x1b[0m.txt"
+    let osc_name = "\x1b]0;PWNED_TITLE\x07innocent.md"
+    let cr_name = "real.txt\rfake_overwrite.txt"
+    let bidi_name = "invoice_\u{202E}gpj.exe"
+
+    assert(terminal.has_term_hazard(csi_name))
+    assert(terminal.has_term_hazard(osc_name))
+    assert(terminal.has_term_hazard(cr_name))
+    assert(terminal.has_term_hazard(bidi_name))
+
+    let app = tui.TestApp.new<bloot_core.AppMsg>(100u16, 32u16)
+    let st = tui_state_new(bloot_core.sample_test_state(), true)
+
+    // Inject hostile filenames into Scan preview (Backup step).
+    st.app.step = .Backup
+    st.app.scan_preview_paths = [csi_name.clone(), osc_name.clone(), cr_name.clone(), bidi_name.clone()]
+    assert_tui_clean_frame(mut app, mut st, "escape_scan_preview")
+    for r in 0u64..app.rt.grid.rows {
+        assert !terminal.has_term_hazard(app.row(r))
+    }
+    let scan_text = app.text()
+    assert !scan_text.contains("PWNED_TITLE")
+    assert scan_text.contains("innocent.md")
+
+    // Inject hostile filenames into Restore preview.
+    st.app.mode = .Restore
+    st.app.restore_preview_done = true
+    st.app.restore_preview_rows = [
+        bloot_core.RestorePreviewRow { rel_path: csi_name, action_tag: "NEW", detail: "extract" },
+        bloot_core.RestorePreviewRow { rel_path: osc_name, action_tag: "CONFLICT", detail: "move" },
+        bloot_core.RestorePreviewRow { rel_path: cr_name, action_tag: "NEW", detail: "extract" },
+        bloot_core.RestorePreviewRow { rel_path: bidi_name, action_tag: "SSH", detail: "chmod" },
+    ]
+    assert_tui_clean_frame(mut app, mut st, "escape_restore_preview")
+    for r in 0u64..app.rt.grid.rows {
+        assert !terminal.has_term_hazard(app.row(r))
+    }
+    let restore_text = app.text()
+    assert !restore_text.contains("PWNED_TITLE")
+    assert restore_text.contains("innocent.md")
+}

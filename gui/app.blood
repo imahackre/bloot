@@ -1,0 +1,524 @@
+namespace bloot_gui
+
+priv fn step_label(num: str, name: str, done: bool, active: bool) -> str {
+    if done { "[OK] $num. $name" } else if active { "[>>] $num. $name" } else { "$num. $name" }
+}
+
+priv fn verify_status_badge(s: bloot_core.VerifyCheckState) -> (str, Tone) {
+    match s {
+        .Pending => ("[PENDING]", .Neutral)
+        .Passed => ("[PASS]", .Ok)
+        .Failed => ("[FAIL]", .Danger)
+    }
+}
+
+priv fn draw_rail_wide(st: bloot_core.AppState, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    let rail_st = v.style(ui.Style {
+        bg: .Some(pal.rail_bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.all(14.0)
+    })
+    v.col("rail", ui.Box { style: rail_st, w: .Fixed { pt: 220.0 }, h: .Fill, gap: 10.0 }, |mut v| {
+        let brand_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(17.0, scale), ui.FACE_SEMIBOLD)
+            color: .Some(pal.text)
+        })
+        let sub_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(11.5, scale), ui.FACE_REGULAR)
+            color: .Some(pal.text_muted)
+        })
+        v.text_box("brand", "bloot", .Fill, .Hug, brand_st)
+        v.text_box("sub", "Single-USB Linux Migration", .Fill, .Hug, sub_st)
+
+        let is_prep = st.mode is .Prepare
+        bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
+        bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
+
+        if is_prep {
+            let sec_st = v.style(ui.Style {
+                font: ui.Font.sized(font_pt(11.5, scale), ui.FACE_MEDIUM)
+                color: .Some(pal.text_muted)
+            })
+            v.text_box("steps_hdr", "PREPARE STEPS", .Fill, .Hug, sec_st)
+            bloot_button(mut v, "step_drive", step_label("1", "Drive", st.usb_prepared, st.step is .Drive), BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
+            bloot_button(mut v, "step_backup", step_label("2", "Backup", st.backup_done, st.step is .Backup), BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
+            bloot_button(mut v, "step_iso", step_label("3", "Add ISO", st.iso_added, st.step is .AddIso), BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
+            bloot_button(mut v, "step_verify", step_label("4", "Verify", st.verified_done, st.step is .Verify), BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
+        }
+
+        v.spacer("rail_flex", .Fixed { pt: 1.0 }, .Fill)
+        let theme_lbl = match st.theme {
+            .Dark => "Switch to Light"
+            .Light => "Switch to Dark"
+        }
+        bloot_button(mut v, "toggle_theme", theme_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleTheme)
+        let mot_lbl = if st.reduced_motion { "Motion: Reduced" } else { "Motion: Full" }
+        bloot_button(mut v, "toggle_motion", mot_lbl, BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .ToggleReducedMotion)
+    })
+}
+
+priv fn draw_topbar_compact(st: bloot_core.AppState, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    let bar_st = v.style(ui.Style {
+        bg: .Some(pal.rail_bg)
+        border_w: 1.0
+        border: .Some(pal.border)
+        pad: ui.Insets.xy(12.0, 10.0)
+    })
+    v.col("topbar", ui.Box { style: bar_st, w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+        let is_prep = st.mode is .Prepare
+        let stacked = scale >= 1.5
+        if stacked {
+            bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
+            bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
+        } else {
+            v.row("mode_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "mode_prepare", "Prepare USB", BtnSpec { variant: if is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Prepare })
+                bloot_button(mut v, "mode_restore", "Restore OS", BtnSpec { variant: if !is_prep { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetMode { mode: .Restore })
+                let theme_lbl = match st.theme {
+                    .Dark => "Light"
+                    .Light => "Dark"
+                }
+                bloot_button(mut v, "toggle_theme", theme_lbl, BtnSpec { variant: .Ghost, scale: scale }, pal, .ToggleTheme)
+            })
+        }
+        if is_prep {
+            if stacked {
+                v.row("step_row_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    bloot_button(mut v, "step_drive", "1. Drive", BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
+                    bloot_button(mut v, "step_backup", "2. Backup", BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
+                })
+                v.row("step_row_b", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    bloot_button(mut v, "step_iso", "3. ISO", BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
+                    bloot_button(mut v, "step_verify", "4. Verify", BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
+                })
+            } else {
+                v.row("step_row", ui.Box { w: .Fill, h: .Hug, gap: 6.0, align: .Center }, |mut v| {
+                    bloot_button(mut v, "step_drive", "1. Drive", BtnSpec { variant: if st.step is .Drive { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Drive })
+                    bloot_button(mut v, "step_backup", "2. Backup", BtnSpec { variant: if st.step is .Backup { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Backup })
+                    bloot_button(mut v, "step_iso", "3. ISO", BtnSpec { variant: if st.step is .AddIso { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .AddIso })
+                    bloot_button(mut v, "step_verify", "4. Verify", BtnSpec { variant: if st.step is .Verify { .Primary } else { .Ghost }, fill: true, scale: scale }, pal, .SetStep { step: .Verify })
+                })
+            }
+        }
+    })
+}
+
+priv fn draw_drive_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "drive_card", "Step 1: Select USB Drive", "Only removable whole-disk USB drives can be selected. Internal system drives stay locked.", scale, pal, |mut v| {
+        if st.devices.is_empty() {
+            bloot_alert(mut v, "empty_usb", "[NO USB DETECTED]", "Plug in a removable USB stick (at least 2 GiB) and click Refresh Drives.", .Warn, scale, pal)
+        } else {
+            for i in 0u64..st.devices.len() {
+                let cand = st.devices[i]
+                let size_s = bloot_core.format_bytes(cand.device.size)
+                let dev_key = "dev_${i}"
+                let meta = "Bus: ${cand.device.tran}  Size: $size_s  Serial: ${cand.device.serial}"
+                if cand.eligible {
+                    let selected = st.selected_device_path == cand.device.path
+                    let row_st = v.style(ui.Style {
+                        bg: .Some(if selected { pal.info_soft_bg } else { pal.surface_alt })
+                        border_w: if selected { 2.0 } else { 1.0 }
+                        border: .Some(if selected { pal.accent } else { pal.border })
+                        radius: 6.0
+                        corners: .Rounded
+                        pad: ui.Insets.all(12.0)
+                    })
+                    v.col(dev_key, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        let name_st = v.style(ui.Style {
+                            font: ui.Font.sized(font_pt(13.5, scale), ui.FACE_SEMIBOLD)
+                            color: .Some(if selected { pal.info_soft_fg } else { pal.text })
+                        })
+                        let meta_st = v.style(ui.Style {
+                            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
+                            color: .Some(if selected { pal.info_soft_fg } else { pal.text_muted })
+                        })
+                        v.text_box("title", "${cand.device.path} - ${cand.device.model}", .Fill, .Hug, name_st)
+                        v.text_box("meta", meta, .Fill, .Hug, meta_st)
+                        bloot_button(mut v, "select", if selected { "Selected (${cand.device.name})" } else { "Select ${cand.device.name}" }, BtnSpec { variant: if selected { .Primary } else { .Secondary }, fill: compact, scale: scale }, pal, .SelectDevice { path: cand.device.path.clone() })
+                    })
+                } else {
+                    let reason_lbl = match cand.refusal {
+                        .Some(r) => bloot_core.refusal_short_label(r)
+                        .None => "Locked"
+                    }
+                    let lock_st = v.style(ui.Style {
+                        bg: .Some(pal.surface_alt)
+                        border_w: 1.0
+                        border: .Some(pal.border)
+                        radius: 6.0
+                        corners: .Rounded
+                        pad: ui.Insets.all(12.0)
+                    })
+                    v.col(dev_key, ui.Box { style: lock_st, w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        let name_st = v.style(ui.Style {
+                            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_MEDIUM)
+                            color: .Some(pal.text_muted)
+                        })
+                        let meta_st = v.style(ui.Style {
+                            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
+                            color: .Some(pal.text_muted)
+                        })
+                        v.text_box("title", "${cand.device.path} - ${cand.device.model}", .Fill, .Hug, name_st)
+                        v.text_box("meta", meta, .Fill, .Hug, meta_st)
+                        bloot_badge(mut v, "lock_badge", "[LOCKED] $reason_lbl", .Danger, scale, pal)
+                        bloot_button(mut v, "select", "Protected Drive", BtnSpec { variant: .Secondary, disabled: true, fill: compact, scale: scale }, pal, .SelectDevice { path: cand.device.path.clone() })
+                    })
+                }
+            }
+        }
+
+        let can_open = bloot_core.selected_device_is_eligible(st)
+        if compact {
+            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                bloot_button(mut v, "refresh", "Refresh Drives", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .RefreshDevices)
+                bloot_button(mut v, "open_erase", "Erase and Prepare USB", BtnSpec { variant: .Danger, disabled: !can_open, fill: true, scale: scale }, pal, .OpenEraseModal)
+            })
+        } else {
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "refresh", "Refresh Drives", BtnSpec { variant: .Secondary, scale: scale }, pal, .RefreshDevices)
+                bloot_button(mut v, "open_erase", "Erase and Prepare USB", BtnSpec { variant: .Danger, disabled: !can_open, scale: scale }, pal, .OpenEraseModal)
+            })
+        }
+    })
+}
+
+priv fn draw_backup_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "backup_card", "Step 2: Select Home Folders & Encrypt", "Choose what to back up, verify available USB space, and set a passphrase.", scale, pal, |mut v| {
+        let sel_bytes = bloot_core.selected_backup_bytes(st)
+        let fits = bloot_core.backup_fits_usb(st)
+        let ratio = bloot_core.backup_space_ratio(st)
+        let gauge_tone = if !fits { Tone.Danger } else if ratio >= 0.80 { Tone.Warn } else { Tone.Ok }
+        let sp_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MEDIUM)
+            color: .Some(pal.text)
+        })
+        v.text_box("space_lbl", "Selected: ${bloot_core.format_bytes(sel_bytes)} / Free on USB: ${bloot_core.format_bytes(st.usb_free_bytes)}", .Fill, .Hug, sp_st)
+        bloot_progress(mut v, "space_bar", ratio, gauge_tone, pal)
+
+        for i in 0u64..st.folders.len() {
+            let f = st.folders[i]
+            let row_lbl = "${f.label} (${bloot_core.format_bytes(f.size_bytes)})"
+            bloot_checkbox_row(mut v, "fld_${i}", row_lbl, f.enabled, scale, pal, .ToggleFolder { key: f.key.clone() })
+        }
+
+        let (pass_ok, pass_msg) = bloot_core.passphrase_validation(st)
+        bloot_text_field(mut v, FieldConfig {
+            key: "pass_field"
+            label: "Backup Passphrase"
+            value: st.passphrase.clone()
+            helper: ""
+            scale: scale
+        }, pal, |move next| .SetPassphrase { text: move next })
+        bloot_text_field(mut v, FieldConfig {
+            key: "pass_confirm_field"
+            label: "Confirm Passphrase"
+            value: st.passphrase_confirm.clone()
+            helper: pass_msg
+            helper_tone: if pass_ok { .Ok } else { .Warn }
+            scale: scale
+        }, pal, |move next| .SetPassphraseConfirm { text: move next })
+
+        if st.backup_running || st.backup_done {
+            let pct_f = st.backup_progress_pct.to_f32() / 100.0
+            bloot_progress(mut v, "run_prog", pct_f, .Ok, pal)
+            let shown = bloot_core.truncate_middle(st.backup_progress_path, 48u64)
+            let p_st = v.style(ui.Style {
+                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
+                color: .Some(pal.text_muted)
+            })
+            v.text_box("run_path", "${st.backup_progress_pct}% - $shown", .Fill, .Hug, p_st)
+        }
+
+        let can_run = bloot_core.can_start_backup(st)
+        let cipher_lbl = match st.cipher {
+            .Gpg => "Cipher: GPG AES-256"
+            .Age => "Cipher: age"
+        }
+        if compact {
+            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                bloot_button(mut v, "cipher", cipher_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleCipher)
+                bloot_button(mut v, "start_backup", "Start Backup", BtnSpec { variant: .Primary, disabled: !can_run, fill: true, scale: scale }, pal, .StartBackup)
+                if st.backup_running {
+                    bloot_button(mut v, "cancel_backup", "Cancel", BtnSpec { variant: .Danger, fill: true, scale: scale }, pal, .CancelBackup)
+                }
+            })
+        } else {
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "cipher", cipher_lbl, BtnSpec { variant: .Secondary, scale: scale }, pal, .ToggleCipher)
+                bloot_button(mut v, "start_backup", "Start Backup", BtnSpec { variant: .Primary, disabled: !can_run, scale: scale }, pal, .StartBackup)
+                if st.backup_running {
+                    bloot_button(mut v, "cancel_backup", "Cancel", BtnSpec { variant: .Danger, scale: scale }, pal, .CancelBackup)
+                }
+            })
+        }
+    })
+}
+
+priv fn draw_iso_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "iso_card", "Step 3: Add Bootable Linux ISO", "Inspect the ISO for loopback.cfg or a verified distro profile before writing.", scale, pal, |mut v| {
+        bloot_text_field(mut v, FieldConfig {
+            key: "iso_path_field"
+            label: "ISO File Path"
+            value: st.iso_path.clone()
+            helper: "Remaining USB space: ${bloot_core.format_bytes(bloot_core.usb_remaining_after_backup(st))}"
+            scale: scale
+        }, pal, |move next| .SetIsoPath { text: move next })
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "iso_sha_field"
+            label: "Expected SHA-256 (Optional)"
+            value: st.iso_expected_sha256.clone()
+            helper: "Paste the official distro checksum to verify before copying."
+            scale: scale
+        }, pal, |move next| .SetIsoSha256 { text: move next })
+
+        match st.iso_status {
+            .Empty => bloot_alert(mut v, "iso_state", "[INFO] NOT INSPECTED", "Click Inspect ISO to verify the boot profile and checksum.", .Info, scale, pal)
+            .Supported { profile_label, iso_name, size_bytes, .. } => {
+                bloot_alert(mut v, "iso_state", "[OK] SUPPORTED ISO", "$iso_name (${bloot_core.format_bytes(size_bytes)}) - $profile_label", .Ok, scale, pal)
+            }
+            .Unsupported { reason } => {
+                bloot_alert(mut v, "iso_state", "[STOP] UNSUPPORTED ISO", reason, .Danger, scale, pal)
+            }
+            .ShaMismatch { expected, actual } => {
+                bloot_alert(mut v, "iso_state", "[STOP] CHECKSUM MISMATCH", "Expected $expected but got $actual", .Danger, scale, pal)
+            }
+        }
+
+        let can_copy = bloot_core.can_add_iso(st)
+        if compact {
+            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                bloot_button(mut v, "inspect_iso", "Inspect ISO", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .InspectIso)
+                bloot_button(mut v, "add_iso", "Add ISO to USB", BtnSpec { variant: .Primary, disabled: !can_copy, fill: true, scale: scale }, pal, .ApplyAddIso)
+            })
+        } else {
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "inspect_iso", "Inspect ISO", BtnSpec { variant: .Secondary, scale: scale }, pal, .InspectIso)
+                bloot_button(mut v, "add_iso", "Add ISO to USB", BtnSpec { variant: .Primary, disabled: !can_copy, scale: scale }, pal, .ApplyAddIso)
+            })
+        }
+    })
+}
+
+priv fn draw_verify_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "verify_card", "Step 4: Replug & Verify Physical USB", "Verify from physical flash rather than Linux page cache before wiping your current OS.", scale, pal, |mut v| {
+        bloot_alert(mut v, "replug_banner", "[ACTION] REPLUG USB FIRST", "Unmount and physically unplug the USB stick for 5 seconds, plug it back in, then run verification.", .Warn, scale, pal)
+
+        let (m_lbl, m_tone) = verify_status_badge(st.verify_manifest)
+        let (i_lbl, i_tone) = verify_status_badge(st.verify_iso)
+        let (g_lbl, g_tone) = verify_status_badge(st.verify_grub)
+
+        let row_txt_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_REGULAR)
+            color: .Some(pal.text)
+        })
+        v.col("chk_1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            bloot_badge(mut v, "b", m_lbl, m_tone, scale, pal)
+            v.text_box("t", "Decrypt backup archive and verify every SHA-256 entry in manifest.txt", .Fill, .Hug, row_txt_st)
+        })
+        v.col("chk_2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            bloot_badge(mut v, "b", i_lbl, i_tone, scale, pal)
+            v.text_box("t", "Verify ISO checksum on BLOOT_DATA", .Fill, .Hug, row_txt_st)
+        })
+        v.col("chk_3", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+            bloot_badge(mut v, "b", g_lbl, g_tone, scale, pal)
+            v.text_box("t", "Validate grub.cfg syntax with grub-script-check", .Fill, .Hug, row_txt_st)
+        })
+
+        bloot_alert(mut v, "reminder_321", "[3-2-1 REMINDER]", "Keep one encrypted copy of backup.tar.zst.gpg and manifest.txt off this USB (phone, external drive, or cloud) before wiping your internal disk.", .Info, scale, pal)
+
+        bloot_button(mut v, "run_verify", "Run Full Verification", BtnSpec { variant: .Primary, fill: compact, scale: scale }, pal, .RunVerify)
+    })
+}
+
+priv fn draw_restore_screen(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "restore_card", "Restore Backup to Fresh OS", "Run a mandatory Dry-Run Preview to inspect conflicts and .ssh permission hardening before restoring.", scale, pal, |mut v| {
+        bloot_text_field(mut v, FieldConfig {
+            key: "rest_backup_field"
+            label: "Detected Backup Directory"
+            value: st.restore_backup_path.clone()
+            helper: "Expected: BLOOT_DATA/bloot containing backup.tar.zst.gpg and manifest.txt"
+            scale: scale
+        }, pal, |move next| .SetRestoreBackupPath { text: move next })
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "rest_target_field"
+            label: "Target Home Directory"
+            value: st.restore_target_home.clone()
+            helper: "Existing conflicting files are safely moved to ~/bloodboot-replaced/<timestamp>/"
+            scale: scale
+        }, pal, |move next| .SetRestoreTargetHome { text: move next })
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "rest_pass_field"
+            label: "Backup Passphrase"
+            value: st.restore_passphrase.clone()
+            helper: ""
+            scale: scale
+        }, pal, |move next| .SetRestorePassphrase { text: move next })
+
+        if st.restore_preview_done {
+            bloot_alert(
+                mut v,
+                "preview_summary",
+                "[OK] DRY-RUN PREVIEW COMPLETE",
+                "New files: ${st.restore_new_count}  |  Conflicts moved to ~/bloodboot-replaced: ${st.restore_conflict_count}  |  .ssh hardenings: ${st.restore_ssh_count}",
+                .Ok,
+                scale,
+                pal,
+            )
+            let row_st = v.style(ui.Style {
+                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
+                color: .Some(pal.text)
+            })
+            let lim = if st.restore_preview_rows.len() < 6u64 { st.restore_preview_rows.len() } else { 6u64 }
+            for i in 0u64..lim {
+                let r = st.restore_preview_rows[i]
+                let shown = bloot_core.truncate_middle(r.rel_path, 42u64)
+                v.text_box("prow_${i}", "[${r.action_tag}] $shown", .Fill, .Hug, row_st)
+            }
+        } else {
+            bloot_alert(mut v, "preview_req", "[REQUIRED] PREVIEW BEFORE RESTORE", "Restore Files to Home stays disabled until Dry-Run Preview completes.", .Warn, scale, pal)
+        }
+
+        let can_apply = bloot_core.can_apply_restore(st)
+        if compact {
+            v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                bloot_button(mut v, "run_preview", "Dry-Run Preview", BtnSpec { variant: .Primary, fill: true, scale: scale }, pal, .RunRestorePreview)
+                bloot_button(mut v, "run_apply", "Restore Files to Home", BtnSpec { variant: .Secondary, disabled: !can_apply, fill: true, scale: scale }, pal, .RunRestoreApply)
+            })
+        } else {
+            v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "run_preview", "Dry-Run Preview", BtnSpec { variant: .Primary, scale: scale }, pal, .RunRestorePreview)
+                bloot_button(mut v, "run_apply", "Restore Files to Home", BtnSpec { variant: .Secondary, disabled: !can_apply, scale: scale }, pal, .RunRestoreApply)
+            })
+        }
+    })
+}
+
+priv fn draw_erase_modal(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    if !st.erase_modal_open {
+        return
+    }
+    let unlocked = bloot_core.can_confirm_erase(st)
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.scrim)
+        pad: ui.Insets.all(16.0)
+    })
+    v.stack("erase_modal", ui.Box { style: scrim_st, w: .Fill, h: .Fill }, |mut v| {
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(pal.surface)
+                border_w: 2.0
+                border: .Some(pal.danger)
+                radius: 8.0
+                corners: .Rounded
+                pad: ui.Insets.all(16.0)
+            })
+            v.scroll("panel", ui.Box { style: panel_st, w: .Fill, max_w: 460.0, h: .Fill, max_h: 440.0, gap: 12.0 }, |mut v| {
+                v.describe_dialog()
+                // Escape always cancels; bare Enter is intentionally NEVER bound to destructive erase.
+                v.key(.Escape, ui.Mods {}, .CloseEraseModal)
+                let title_st = v.style(ui.Style {
+                    font: ui.Font.sized(font_pt(16.0, scale), ui.FACE_SEMIBOLD)
+                    color: .Some(pal.danger_soft_fg)
+                })
+                v.text_box("title", "Confirm Erase and Prepare USB", .Fill, .Hug, title_st)
+                bloot_alert(
+                    mut v,
+                    "warn",
+                    "[DESTRUCTIVE ACTION]",
+                    "All data on ${st.selected_device_path} will be erased and replaced with BLOOT_EFI + BLOOT_DATA.",
+                    .Danger,
+                    scale,
+                    pal,
+                )
+                bloot_text_field(mut v, FieldConfig {
+                    key: "confirm_field"
+                    label: "Type '${st.selected_device_name}' to unlock"
+                    value: st.erase_confirm_input.clone()
+                    helper: if unlocked { "Exact basename matched. Ready to erase." } else { "Button stays disabled until exact device basename matches." }
+                    helper_tone: if unlocked { .Ok } else { .Warn }
+                    scale: scale
+                }, pal, |move next| .SetEraseConfirmInput { text: move next })
+
+                if compact {
+                    v.col("actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        bloot_button(mut v, "cancel", "Cancel", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .CloseEraseModal)
+                        bloot_button(mut v, "confirm", "Confirm Erase", BtnSpec { variant: .Danger, disabled: !unlocked, fill: true, scale: scale }, pal, .ConfirmErase)
+                    })
+                } else {
+                    v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: .Center }, |mut v| {
+                        bloot_button(mut v, "cancel", "Cancel", BtnSpec { variant: .Secondary, scale: scale }, pal, .CloseEraseModal)
+                        bloot_button(mut v, "confirm", "Confirm Erase", BtnSpec { variant: .Danger, disabled: !unlocked, scale: scale }, pal, .ConfirmErase)
+                    })
+                }
+            })
+        })
+    })
+}
+
+priv fn draw_main_content(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    let scroll_st = v.style(ui.Style {
+        pad: ui.Insets.all(if compact { 12.0 } else { 20.0 })
+    })
+    v.scroll("main_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill, align: .Center }, |mut v| {
+        v.col("pane", ui.Box { w: .Fill, max_w: 680.0, h: .Hug, gap: 12.0 }, |mut v| {
+            if !st.error_msg.is_empty() {
+                bloot_alert(mut v, "err_banner", "[ERROR]", st.error_msg, .Danger, scale, pal)
+            } else if !st.notice.is_empty() {
+                bloot_alert(mut v, "notice_banner", "[STATUS]", st.notice, .Info, scale, pal)
+            }
+            match st.mode {
+                .Prepare => match st.step {
+                    .Drive => draw_drive_step(st, compact, scale, pal, mut v)
+                    .Backup => draw_backup_step(st, compact, scale, pal, mut v)
+                    .AddIso => draw_iso_step(st, compact, scale, pal, mut v)
+                    .Verify => draw_verify_step(st, compact, scale, pal, mut v)
+                }
+                .Restore => draw_restore_screen(st, compact, scale, pal, mut v)
+            }
+        })
+    })
+}
+
+pub fn draw_gui(st: bloot_core.AppState, mut v: ui.View<bloot_core.AppMsg>) {
+    // Use v.vp() (never v.width()/v.height()) so strict ViewportRead linting stays clean.
+    let vp = v.vp()
+    let scale = scale_f32(st)
+    let pal = palette_for(st.theme)
+    let compact = vp.w < 800.0 || scale >= 1.5
+
+    // Single opaque root background avoids RedundantOverdraw.
+    let root_st = v.style(ui.Style {
+        bg: .Some(pal.bg)
+    })
+    v.stack("root", ui.Box { style: root_st, w: .Fill, h: .Fill }, |mut v| {
+        if compact {
+            v.col("shell_compact", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                draw_topbar_compact(st, scale, pal, mut v)
+                draw_main_content(st, compact, scale, pal, mut v)
+            })
+        } else {
+            v.row("shell_wide", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                draw_rail_wide(st, scale, pal, mut v)
+                draw_main_content(st, compact, scale, pal, mut v)
+            })
+        }
+        draw_erase_modal(st, compact, scale, pal, mut v)
+    })
+}
+
+pub fn on_gui_msg_live(mut st: bloot_core.AppState, move msg: bloot_core.AppMsg, mut cmds: ui.Cmds<bloot_core.AppMsg>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, bloot_core.CryptoCodec, bloot_core.FileModes } {
+    let eff = bloot_core.reduce_app_msg(mut st, msg)
+    if eff is .QuitApp {
+        cmds.quit()
+        return
+    }
+    bloot_core.execute_live_effect(mut st, eff)
+}
