@@ -586,3 +586,92 @@ pub fn query_host_udev_info(device_path: str) -> Option<UdevInfo> needs { std.sy
         .Err(_) => .None
     }
 }
+
+@derive(Eq, Show)
+pub struct BlootUsbPartitionInfo {
+    pub has_bloot_efi: bool = false
+    pub has_bloot_data: bool = false
+    pub efi_part_path: str = ""
+    pub data_part_path: str = ""
+    pub efi_mount: str = ""
+    pub data_mount: str = ""
+    pub data_size_bytes: u64 = 0u64
+    pub existing_labels: Vec<str> = []
+}
+
+priv fn first_real_mountpoint(mps: Vec<str>) -> str {
+    for mp in mps {
+        let trimmed = mp.trim()
+        if !trimmed.is_empty() && trimmed != "[SWAP]" {
+            return trimmed.clone()
+        }
+    }
+    ""
+}
+
+priv fn collect_bloot_partitions(children: Vec<BlockDevice>, mut info: BlootUsbPartitionInfo) {
+    for ch in children {
+        let mp = first_real_mountpoint(ch.mountpoints)
+        let lbl_raw = ch.label.trim().clone()
+        let lbl = std.text.ascii_lower_str(lbl_raw)
+        if lbl == "bloot_efi" {
+            info.has_bloot_efi = true
+            info.efi_part_path = ch.path.clone()
+            if !mp.is_empty() {
+                info.efi_mount = mp.clone()
+            }
+        } else if lbl == "bloot_data" {
+            info.has_bloot_data = true
+            info.data_part_path = ch.path.clone()
+            info.data_size_bytes = ch.size
+            if !mp.is_empty() {
+                info.data_mount = mp.clone()
+            }
+        }
+        if !lbl_raw.is_empty() {
+            info.existing_labels.push(lbl_raw)
+        } else if !ch.fstype.trim().is_empty() {
+            info.existing_labels.push("${ch.name} (${ch.fstype.trim()})")
+        } else if !ch.name.is_empty() {
+            info.existing_labels.push(ch.name.clone())
+        }
+        if !ch.children.is_empty() {
+            collect_bloot_partitions(ch.children, mut info)
+        }
+    }
+}
+
+pub fn inspect_bloot_usb_partitions(dev: BlockDevice) -> BlootUsbPartitionInfo {
+    let info = BlootUsbPartitionInfo {}
+    collect_bloot_partitions(dev.children, mut info)
+    info
+}
+
+pub fn is_bloot_formatted(info: BlootUsbPartitionInfo) -> bool {
+    info.has_bloot_efi && info.has_bloot_data
+}
+
+pub fn format_existing_labels(labels: Vec<str>) -> str {
+    if labels.is_empty() {
+        return ""
+    }
+    let out = ""
+    let lim = if labels.len() < 4u64 { labels.len() } else { 4u64 }
+    for i in 0u64..lim {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(labels[i])
+    }
+    if labels.len() > 4u64 {
+        out.push(", ...")
+    }
+    out
+}
+
+pub fn find_block_device_mountpoint(devices: Vec<BlockDevice>, path: str) -> str {
+    match find_device_recursive(devices, path, false) {
+        .Some((dev, _)) => first_real_mountpoint(dev.mountpoints)
+        .None => ""
+    }
+}

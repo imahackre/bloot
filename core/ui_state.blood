@@ -117,6 +117,7 @@ pub enum AppMsg {
     PreviewPrevPage
     PreviewNextPage
     SetBackupOutDir { text: str }
+    ResetBackupOutDirToUsb
     ToggleCipher
     SetPassphrase { text: str }
     SetPassphraseConfirm { text: str }
@@ -164,6 +165,7 @@ pub struct AppState {
     pub custom_path_input: str = ""
     pub exclude_input: str = ""
     pub backup_out_dir: str = "/media/BLOOT_DATA/bloot"
+    pub backup_out_dir_custom: bool = false
     pub scan_fresh: bool = false
     pub scan_total_files: u64 = 0u64
     pub scan_total_dirs: u64 = 0u64
@@ -196,6 +198,8 @@ pub struct AppState {
     pub verified_done: bool = false
 
     pub restore_backup_path: str = ""
+    pub restore_backup_path_custom: bool = false
+    pub restore_usb_detected: bool = false
     pub restore_target_home: str = ""
     pub restore_passphrase: str = ""
     pub restore_preview_done: bool = false
@@ -796,7 +800,80 @@ pub fn iso_profile_badge_text(profile: IsoBootProfile) -> str {
     }
 }
 
-priv fn invalidate_verify(mut st: AppState) {
+pub fn sync_usb_mount_state(mut st: AppState) {
+    let any_data_mount = ""
+    for cand in st.devices {
+        if cand.eligible {
+            let info = inspect_bloot_usb_partitions(cand.device)
+            if !info.data_mount.is_empty() && any_data_mount.is_empty() {
+                any_data_mount = info.data_mount.clone()
+            }
+        }
+    }
+    st.restore_usb_detected = !any_data_mount.is_empty()
+    if !any_data_mount.is_empty() && !st.restore_backup_path_custom {
+        st.restore_backup_path = "${any_data_mount}/bloot"
+    }
+
+    if st.selected_device_path.is_empty() {
+        return
+    }
+    for cand in st.devices {
+        if cand.device.path == st.selected_device_path && cand.eligible {
+            let info = inspect_bloot_usb_partitions(cand.device)
+            st.usb_prepared = is_bloot_formatted(info)
+            if !info.efi_mount.is_empty() {
+                st.efi_mount = info.efi_mount.clone()
+            }
+            if !info.data_mount.is_empty() {
+                st.data_mount = info.data_mount.clone()
+                if !st.backup_out_dir_custom {
+                    st.backup_out_dir = "${st.data_mount}/bloot"
+                }
+                if !st.restore_backup_path_custom {
+                    st.restore_backup_path = "${st.data_mount}/bloot"
+                    st.restore_usb_detected = true
+                }
+            }
+            if info.data_size_bytes > 0u64 {
+                st.usb_free_bytes = info.data_size_bytes
+            }
+            return
+        }
+    }
+}
+
+pub fn ensure_selected_usb_mounted_if_present(
+    mut st: AppState,
+) needs { std.sys.Fs, std.sys.Process } {
+    if st.selected_device_path.is_empty() {
+        return
+    }
+    for cand in st.devices {
+        if cand.device.path == st.selected_device_path && cand.eligible {
+            let info = inspect_bloot_usb_partitions(cand.device)
+            if is_bloot_formatted(info) && (info.efi_mount.is_empty() || info.data_mount.is_empty()) {
+                match try ensure_bloot_usb_mounted(info.efi_part_path, info.data_part_path) {
+                    .Ok(mnt) => {
+                        st.efi_mount = mnt.efi_mount.clone()
+                        st.data_mount = mnt.data_mount.clone()
+                        if !st.backup_out_dir_custom {
+                            st.backup_out_dir = "${st.data_mount}/bloot"
+                        }
+                        if !st.restore_backup_path_custom {
+                            st.restore_backup_path = "${st.data_mount}/bloot"
+                            st.restore_usb_detected = true
+                        }
+                    }
+                    .Err(_) => ()
+                }
+            }
+            return
+        }
+    }
+}
+
+pub fn invalidate_verify(mut st: AppState) {
     st.verified_done = false
     st.verify_manifest = .Pending
     st.verify_iso = .Pending
@@ -870,7 +947,12 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
                     }
                     st.erase_confirm_input = ""
                     st.error_msg = ""
-                    st.notice = "Selected ${cand.device.path} (${cand.device.model})"
+                    sync_usb_mount_state(mut st)
+                    if st.usb_prepared {
+                        st.notice = "Selected ${cand.device.path} - BLOOT partitions detected."
+                    } else {
+                        st.notice = "Selected ${cand.device.path} (${cand.device.model})"
+                    }
                     return .None
                 }
             }
@@ -1114,6 +1196,13 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
         }
         .SetBackupOutDir { text } => {
             st.backup_out_dir = text.clone()
+            let trimmed = text.trim()
+            st.backup_out_dir_custom = !trimmed.is_empty() && trimmed != "${st.data_mount}/bloot"
+            .None
+        }
+        .ResetBackupOutDirToUsb => {
+            st.backup_out_dir = "${st.data_mount}/bloot"
+            st.backup_out_dir_custom = false
             .None
         }
         .ToggleCipher => {
@@ -1185,6 +1274,7 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
         }
         .SetRestoreBackupPath { text } => {
             st.restore_backup_path = text.clone()
+            st.restore_backup_path_custom = !text.trim().is_empty()
             st.restore_preview_done = false
             st.restore_applied = false
             .None
@@ -1407,7 +1497,7 @@ priv fn run_live_scan_into_state(mut st: AppState) needs { std.sys.Fs } {
             st.notice = "Exact scan: ${rep.file_count} files, ${rep.dir_count} dirs, ${rep.symlink_count} links (${format_bytes(rep.total_bytes)}), ${st.scan_skipped.len()} skipped."
         }
         .Err(e) => {
-            st.error_msg = "Scan failed: $e"
+            st.error_msg = "Scan failed: ${format_error_human(e)}"
         }
     }
 }
@@ -1421,10 +1511,11 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             match res {
                 .Ok(devs) => {
                     st.devices = classify_usb_candidates(devs, UsbGatePolicy {})
+                    sync_usb_mount_state(mut st)
                     st.notice = "Detected ${st.devices.len()} block device(s)."
                 }
                 .Err(e) => {
-                    st.error_msg = "Failed to list block devices: $e"
+                    st.error_msg = "Failed to list block devices: ${format_error_human(e)}"
                 }
             }
         }
@@ -1439,7 +1530,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                     }
                 }
                 .Err(e) => {
-                    st.error_msg = "Failed to list directory: $e"
+                    st.error_msg = "Failed to list directory: ${format_error_human(e)}"
                 }
             }
         }
@@ -1453,11 +1544,35 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                 .Ok(rep) => {
                     st.usb_prepared = true
                     invalidate_verify(mut st)
-                    st.notice = "Prepared ${rep.device_path} (${rep.efi_part}, ${rep.data_part})."
+                    match try ensure_bloot_usb_mounted(rep.efi_part.clone(), rep.data_part.clone()) {
+                        .Ok(mnt) => {
+                            st.efi_mount = mnt.efi_mount.clone()
+                            st.data_mount = mnt.data_mount.clone()
+                            if !st.backup_out_dir_custom {
+                                st.backup_out_dir = "${st.data_mount}/bloot"
+                            }
+                            if !st.restore_backup_path_custom {
+                                st.restore_backup_path = "${st.data_mount}/bloot"
+                                st.restore_usb_detected = true
+                            }
+                            match try list_host_block_devices() {
+                                .Ok(devs) => {
+                                    st.devices = classify_usb_candidates(devs, UsbGatePolicy {})
+                                    sync_usb_mount_state(mut st)
+                                    st.usb_prepared = true
+                                }
+                                .Err(_) => ()
+                            }
+                            st.notice = "Formatted ${rep.device_path} and mounted BLOOT_DATA at ${st.data_mount}."
+                        }
+                        .Err(me) => {
+                            st.notice = "Formatted ${rep.device_path}; mount BLOOT_DATA in Files if needed (${format_error_human(me)})."
+                        }
+                    }
                     st.step = .Backup
                 }
                 .Err(e) => {
-                    st.error_msg = "USB preparation failed: $e"
+                    st.error_msg = "USB format failed: ${format_error_human(e)}"
                 }
             }
         }
@@ -1465,6 +1580,9 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             run_live_scan_into_state(mut st)
         }
         .RunBackup => {
+            if !st.backup_out_dir_custom {
+                ensure_selected_usb_mounted_if_present(mut st)
+            }
             let cfg = build_config_from_state(st)
             let trimmed_out = st.backup_out_dir.trim()
             let out_dir = if trimmed_out.is_empty() { "${st.data_mount}/bloot" } else { trimmed_out.clone() }
@@ -1487,7 +1605,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                 }
                 .Err(e) => {
                     st.backup_progress_pct = 0u32
-                    st.error_msg = "Backup failed: $e"
+                    st.error_msg = "Backup failed: ${format_error_human(e)}"
                 }
             }
         }
@@ -1498,7 +1616,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             let res = try recover_backup_dir(out_dir, ext)
             match res {
                 .Ok(_) => st.notice = "Backup cancelled; temporary files cleaned."
-                .Err(e) => st.error_msg = "Cleanup warning: $e"
+                .Err(e) => st.error_msg = "Cleanup warning: ${format_error_human(e)}"
             }
         }
         .InspectIso { iso_path, expected_sha256 } => {
@@ -1529,6 +1647,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             }
         }
         .RunAddIso => {
+            ensure_selected_usb_mounted_if_present(mut st)
             let res = try run_add_iso(AddIsoOptions {
                 iso_path: st.iso_path.trim().clone()
                 efi_mount: st.efi_mount.clone()
@@ -1542,11 +1661,12 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                     st.notice = "ISO added (${rep.iso_count} total) and grub.cfg updated."
                 }
                 .Err(e) => {
-                    st.error_msg = "Add ISO failed: $e"
+                    st.error_msg = "Add ISO failed: ${format_error_human(e)}"
                 }
             }
         }
         .RunVerify => {
+            ensure_selected_usb_mounted_if_present(mut st)
             let trimmed_out = st.backup_out_dir.trim()
             let backup_dir = if trimmed_out.is_empty() { "${st.data_mount}/bloot" } else { trimmed_out.clone() }
             let res = try run_verify(VerifyOptions {
@@ -1563,7 +1683,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                         .Ok(_) => st.verify_grub = .Passed
                         .Err(ge) => {
                             st.verify_grub = .Failed
-                            st.error_msg = "grub.cfg check failed: $ge"
+                            st.error_msg = "grub.cfg check failed: ${format_error_human(ge)}"
                         }
                     }
                     st.verify_iso = .Passed
@@ -1575,7 +1695,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                 .Err(e) => {
                     st.verify_manifest = .Failed
                     st.verified_done = false
-                    st.error_msg = "Verification failed: $e"
+                    st.error_msg = "Verification failed: ${format_error_human(e)}"
                 }
             }
         }
@@ -1616,7 +1736,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                 }
                 .Err(e) => {
                     st.restore_preview_done = false
-                    st.error_msg = "Dry-Run Preview failed: $e"
+                    st.error_msg = "Dry-Run Preview failed: ${format_error_human(e)}"
                 }
             }
         }
@@ -1634,7 +1754,7 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                     st.notice = "Restored ${rep.files_restored} files (${rep.conflicts_moved} moved to ${rep.replaced_root})."
                 }
                 .Err(e) => {
-                    st.error_msg = "Restore failed: $e"
+                    st.error_msg = "Restore failed: ${format_error_human(e)}"
                 }
             }
         }

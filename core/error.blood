@@ -163,3 +163,64 @@ pub fn run_checked_cmd_with_stdin(tool: str, args: Vec<str>, stdin_data: [u8]) -
         _ => fail BlootError.CommandFailed { tool: tool.clone(), code: 255u8, stderr: out.stderr }
     }
 }
+
+priv fn first_meaningful_line(stderr: str) -> str {
+    let lines = stderr.split("\n")
+    let fallback = ""
+    for ln in lines {
+        let t = ln.trim()
+        if t.is_empty() {
+            continue
+        }
+        if fallback.is_empty() {
+            fallback = t.clone()
+        }
+        let lower = std.text.ascii_lower_str(t)
+        if lower.contains("permission denied") || lower.contains("cannot open") || lower.contains("error") || lower.contains("failed") || lower.contains("no space") {
+            return t.clone()
+        }
+    }
+    fallback
+}
+
+pub fn format_error_human(e: BlootError) -> str {
+    match e {
+        .ConfigInvalid { detail } => detail.clone()
+        .UnsafePath { path } => "Unsafe path blocked: $path"
+        .UnsafeSymlink { path, target } => "Unsafe symlink blocked: $path -> $target"
+        .SymlinkAncestor { path, ancestor } => "Symlink ancestor blocked: $path ($ancestor)"
+        .UnsupportedEntry { path, kind } => "Unsupported $kind entry: $path"
+        .DecompressionBomb { limit, seen } => "Archive exceeded size limit ($seen > $limit bytes)"
+        .TrailingData { path } => "Unexpected trailing data in $path"
+        .ManifestInvalid { line, detail } => "Invalid manifest line $line: $detail"
+        .ManifestMismatch { path, detail } => "Manifest mismatch for $path: $detail"
+        .ArchiveChecksumMismatch { .. } => "Backup archive SHA-256 checksum mismatch"
+        .ArchiveSizeMismatch { expected, actual } => "Backup size mismatch ($actual != $expected bytes)"
+        .MissingEntry { path } => "Missing expected file: $path"
+        .UnexpectedEntry { path } => "Unexpected archive entry: $path"
+        .MissingArchive { dir } => "No encrypted backup archive found in $dir"
+        .CryptoFailed { tool, code, stderr } => {
+            let msg = first_meaningful_line(stderr)
+            if msg.is_empty() { "$tool failed (exit $code)" } else { "$tool failed: $msg" }
+        }
+        .EmptyPassphrase => "Passphrase cannot be empty"
+        .ToolMissing { tool } => "Required tool '$tool' is not installed"
+        .FileChangedDuringBackup { path, .. } => "File changed while backing up: $path"
+        .UsbRefused { detail, .. } => "USB refused: $detail"
+        .IsoChecksumMismatch { .. } => "ISO SHA-256 checksum does not match"
+        .UnsupportedIso { reason, .. } => "Unsupported ISO: $reason"
+        .GrubFailed { detail } => "GRUB check failed: $detail"
+        .CommandFailed { tool, code, stderr } => {
+            let msg = first_meaningful_line(stderr)
+            if msg.is_empty() { "$tool failed (exit $code)" } else { "$tool failed: $msg" }
+        }
+        .Json { .. } => "Failed to parse device metadata (JSON)"
+        .Io { err } => "I/O error: $err"
+        .Tar { err } => "Archive format error: $err"
+        .ZstdEncode { err } => "Compression error: $err"
+        .ZstdDecode { err } => "Decompression error: $err"
+        .Toml { err } => "Config syntax error: $err"
+        .Errno { err } => "System error: $err"
+        .Utf8 { .. } => "Invalid UTF-8 text encountered"
+    }
+}

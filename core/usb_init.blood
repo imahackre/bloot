@@ -11,6 +11,8 @@ pub struct UsbInitOptions {
     pub efi_size_mib: u64 = 512u64
     pub policy: UsbGatePolicy
     pub serial_console: bool = false
+    pub owner_uid: Option<u32> = .None
+    pub owner_gid: Option<u32> = .None
 }
 
 @derive(Eq, Show)
@@ -108,7 +110,12 @@ priv fn splice_file_into_offset(src_path: str, dst_fd: std.os.Fd, base_offset: u
     close_fd_or_fail(move in_fd, move op_err)?
 }
 
-priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) needs { std.sys.Fs } fails { BlootError } {
+priv fn stream_copy_with_sha256_progress(
+    src_path: str,
+    dst_path: str,
+    total_size: u64,
+    on_pct: |u32| -> (),
+) -> (str, u64) needs { std.sys.Fs } fails { BlootError } {
     let in_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => fail BlootError.Io { err: e }
     }
@@ -121,6 +128,7 @@ priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) need
     let hasher = std.crypto.Sha256.new()
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let total: u64 = 0u64
+    let last_pct: u32 = 0u32
     let op_err: Option<BlootError> = .None
     loop {
         chunk.clear()
@@ -141,6 +149,14 @@ priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) need
             }
         }
         total += n
+        if total_size > 0u64 {
+            let pct_u64 = (total * 100u64) / total_size
+            let pct = if pct_u64 > 100u64 { 100u32 } else { pct_u64.to_u32() }
+            if pct > last_pct {
+                last_pct = pct
+                on_pct(pct)
+            }
+        }
     }
     if op_err.is_none() {
         std.sys.Fs.sync(out_fd, std.os.SyncMode.Stable) catch {
@@ -158,6 +174,10 @@ priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) need
     (std.enc.hex_32(digest), total)
 }
 
+priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) needs { std.sys.Fs } fails { BlootError } {
+    stream_copy_with_sha256_progress(src_path, dst_path, 0u64, |_p| ())?
+}
+
 priv fn umount_quiet(mount_point: str) needs { std.sys.Process } {
     let ok = match try run_checked_cmd("umount", [mount_point.clone()]) {
         .Ok(_) => true
@@ -166,10 +186,14 @@ priv fn umount_quiet(mount_point: str) needs { std.sys.Process } {
     let _ = ok
 }
 
-pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
+pub fn run_usb_init_with_progress(
+    opts: UsbInitOptions,
+    on_progress: |u32, str| -> (),
+) -> UsbInitReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
     if opts.efi_size_mib < 36u64 {
         fail BlootError.ConfigInvalid { detail: "efi_size_mib must be at least 36 MiB for FAT32" }
     }
+    on_progress(10u32, "Validating USB safety guards...")
     let devices = list_host_block_devices()?
     let udev = query_host_udev_info(opts.device_path)
     let validated = validate_usb_target(devices, udev, UsbValidationRequest {
@@ -178,10 +202,12 @@ pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, s
         policy: opts.policy
     })?
 
+    on_progress(20u32, "Unmounting existing volumes...")
     for mp in validated.active_mounts {
         let _ = run_checked_cmd("umount", [mp.clone()])?
     }
 
+    on_progress(35u32, "Writing GPT partition table...")
     let script = render_gpt_sfdisk_script(opts.efi_size_mib)
     let _ = run_checked_cmd_with_stdin(
         "sfdisk",
@@ -199,7 +225,9 @@ pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, s
     let efi_part = partition_path_for(opts.device_path, 1u32)
     let data_part = partition_path_for(opts.device_path, 2u32)
 
+    on_progress(50u32, "Formatting BLOOT_EFI (FAT32)...")
     let _ = run_checked_cmd("mkfs.vfat", ["-F", "32", "-n", BLOOT_EFI_LABEL, efi_part.clone()])?
+    on_progress(65u32, "Formatting BLOOT_DATA (ext4)...")
     let _ = run_checked_cmd("mkfs.ext4", ["-F", "-O", "^metadata_csum_seed,^orphan_file", "-L", BLOOT_DATA_LABEL, data_part.clone()])?
 
     let work = std.r#test.TempDir.with_prefix("bloot_usb_init_") catch {
@@ -223,6 +251,7 @@ pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, s
     }
 
     // Populate BLOOT_EFI
+    on_progress(80u32, "Installing UEFI GRUB bootloader...")
     let _ = run_checked_cmd("mount", [efi_part.clone(), efi_mnt.clone()])?
     let efi_err: Option<BlootError> = .None
     let efi_boot_dir = std.path.join(efi_mnt, "EFI/BOOT")
@@ -257,7 +286,8 @@ pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, s
         fail err
     }
 
-    // Populate BLOOT_DATA with world-readable 0755 directories for fresh OS recovery.
+    // Populate BLOOT_DATA with world-readable 0755 directories (and chown to desktop user when requested).
+    on_progress(92u32, "Preparing BLOOT_DATA folders...")
     let _ = run_checked_cmd("mount", [data_part.clone(), data_mnt.clone()])?
     let data_err: Option<BlootError> = .None
     let isos_dir = std.path.join(data_mnt, "isos")
@@ -280,17 +310,36 @@ pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, s
             e => data_err = .Some(e)
         }
     }
+    if data_err.is_none() {
+        if opts.owner_uid is .Some(uid) {
+            if opts.owner_gid is .Some(gid) {
+                if uid > 0u32 {
+                    let _ = run_checked_cmd("chown", ["-R", "${uid}:${gid}", isos_dir.clone(), bloot_dir.clone()]) catch {
+                        e => {
+                            data_err = .Some(e)
+                            std.sys.Output { stdout: "", stderr: "", status: std.sys.Exit.Code { code: 1u8 } }
+                        }
+                    }
+                }
+            }
+        }
+    }
     umount_quiet(data_mnt)
     if data_err is .Some(err) {
         fail err
     }
 
+    on_progress(96u32, "Finalizing USB filesystem...")
     UsbInitReport {
         device_path: opts.device_path.clone()
         efi_part: efi_part
         data_part: data_part
         grub_cfg_valid: true
     }
+}
+
+pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
+    run_usb_init_with_progress(opts, |_p, _m| ())?
 }
 
 pub fn init_usb_image(opts: UsbImageOptions) -> UsbImageReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
@@ -409,8 +458,12 @@ pub fn init_usb_image(opts: UsbImageOptions) -> UsbImageReport needs { std.sys.F
     }
 }
 
-pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.sys.Process, FileModes } fails { BlootError } {
+pub fn run_add_iso_with_progress(
+    opts: AddIsoOptions,
+    on_progress: |u32, str| -> (),
+) -> AddIsoReport needs { std.sys.Fs, std.sys.Process, FileModes } fails { BlootError } {
     // 1. Validate ISO boot support and optional SHA-256 BEFORE copying anything.
+    on_progress(5u32, "Validating Linux ISO...")
     let info = inspect_iso_file(opts.iso_path, opts.expected_sha256)?
 
     let isos_dir = std.path.join(opts.data_mount, "isos")
@@ -423,9 +476,13 @@ pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.
     }
 
     // 2. Stream copy atomically and re-verify SHA-256 on written bytes.
+    on_progress(10u32, "Copying ISO to USB...")
     let dest_iso = std.path.join(isos_dir, info.iso_filename)
     let tmp_iso = "$dest_iso.tmp"
-    let copy_res = try stream_copy_with_sha256(opts.iso_path, tmp_iso)
+    let copy_res = try stream_copy_with_sha256_progress(opts.iso_path, tmp_iso, info.size_bytes) { pct =>
+        let mapped = 10u32 + (pct * 75u32) / 100u32
+        on_progress(mapped, "Copying ISO to USB (${pct}%)...")
+    }
     let (copied_sha, copied_size) = match copy_res {
         .Ok(v) => v
         .Err(e) => {
@@ -452,6 +509,7 @@ pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.
     sync_dir_path(isos_dir)?
 
     // 3. Re-scan all ISOs in isos/ sorted deterministically and regenerate grub.cfg atomically.
+    on_progress(90u32, "Updating UEFI GRUB menu...")
     let entries = std.sys.Fs.list(isos_dir) catch {
         e => fail BlootError.Io { err: e }
     }
@@ -493,6 +551,7 @@ pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.
     }
     sync_dir_path(grub_dir)?
 
+    on_progress(100u32, "ISO written to USB")
     AddIsoReport {
         dest_iso_path: dest_iso
         sha256: info.sha256
@@ -500,5 +559,58 @@ pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.
         profile: info.profile
         grub_cfg_path: grub_cfg_path
         iso_count: all_isos.len()
+    }
+}
+
+pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.sys.Process, FileModes } fails { BlootError } {
+    run_add_iso_with_progress(opts, |_p, _m| ())?
+}
+
+@derive(Eq, Show)
+pub struct BlootMountResult {
+    pub efi_mount: str
+    pub data_mount: str
+}
+
+priv fn find_live_partition_mountpoint(part_path: str) -> str needs { std.sys.Process } {
+    match try list_host_block_devices() {
+        .Ok(devs) => find_block_device_mountpoint(devs, part_path)
+        .Err(_) => ""
+    }
+}
+
+priv fn mount_bloot_partition(
+    part_path: str,
+    fallback_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { BlootError } {
+    let existing = find_live_partition_mountpoint(part_path)
+    if !existing.is_empty() {
+        return existing
+    }
+    if has_tool("udisksctl") {
+        let ures = try run_checked_cmd("udisksctl", ["mount", "-b", part_path.clone(), "--no-user-interaction"])
+        if ures is .Ok(_) {
+            let mounted = find_live_partition_mountpoint(part_path)
+            if !mounted.is_empty() {
+                return mounted
+            }
+        }
+    }
+    std.sys.Fs.make_dir_all(fallback_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let _ = run_checked_cmd("mount", [part_path.clone(), fallback_dir.clone()])?
+    fallback_dir.clone()
+}
+
+pub fn ensure_bloot_usb_mounted(
+    efi_part: str,
+    data_part: str,
+) -> BlootMountResult needs { std.sys.Fs, std.sys.Process } fails { BlootError } {
+    let efi_mnt = mount_bloot_partition(efi_part, "/media/BLOOT_EFI")?
+    let data_mnt = mount_bloot_partition(data_part, "/media/BLOOT_DATA")?
+    BlootMountResult {
+        efi_mount: efi_mnt
+        data_mount: data_mnt
     }
 }

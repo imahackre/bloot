@@ -165,3 +165,154 @@ test "ui_state: format_bytes and truncate_middle produce bounded clean strings" 
     assert(long.contains("..."))
     assert(long.ends_with(".blood"))
 }
+
+test "ui_state: auto-detects BLOOT_EFI and BLOOT_DATA mounts, marks prepared, and auto-fills Restore" {
+    let bloot_usb = BlockDevice {
+        name: "sdc"
+        kname: "sdc"
+        path: "/dev/sdc"
+        dev_type: "disk"
+        size: 64_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "Samsung FIT Plus 64GB"
+        serial: "AA001122"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: [
+            BlockDevice {
+                name: "sdc1"
+                kname: "sdc1"
+                path: "/dev/sdc1"
+                dev_type: "part"
+                size: 536_870_912u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "vfat"
+                label: "BLOOT_EFI"
+                pkname: "sdc"
+                mountpoints: ["/media/sire/BLOOT_EFI"]
+                children: []
+            },
+            BlockDevice {
+                name: "sdc2"
+                kname: "sdc2"
+                path: "/dev/sdc2"
+                dev_type: "part"
+                size: 63_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "ext4"
+                label: "BLOOT_DATA"
+                pkname: "sdc"
+                mountpoints: ["/media/sire/BLOOT_DATA"]
+                children: []
+            },
+        ]
+    }
+    let st = default_app_state("/home/sire")
+    st.devices = classify_usb_candidates([bloot_usb], UsbGatePolicy {})
+
+    // Before selecting any device, Restore path still auto-fills from plugged-in BLOOT_DATA stick.
+    sync_usb_mount_state(mut st)
+    assert(st.restore_usb_detected)
+    assert(st.restore_backup_path == "/media/sire/BLOOT_DATA/bloot")
+
+    // Selecting the bloot-formatted USB marks it prepared and wires real mountpoints.
+    let _ = reduce_app_msg(mut st, .SelectDevice { path: "/dev/sdc" })
+    assert(st.usb_prepared)
+    assert(st.efi_mount == "/media/sire/BLOOT_EFI")
+    assert(st.data_mount == "/media/sire/BLOOT_DATA")
+    assert(st.backup_out_dir == "/media/sire/BLOOT_DATA/bloot")
+    assert(!st.backup_out_dir_custom)
+    assert(st.usb_free_bytes == 63_000_000_000u64)
+
+    // Custom Dest override is preserved across sync, and ResetBackupOutDirToUsb restores the USB default.
+    let _ = reduce_app_msg(mut st, .SetBackupOutDir { text: "/home/sire/backups/local" })
+    assert(st.backup_out_dir_custom)
+    sync_usb_mount_state(mut st)
+    assert(st.backup_out_dir == "/home/sire/backups/local")
+
+    let _ = reduce_app_msg(mut st, .ResetBackupOutDirToUsb)
+    assert(!st.backup_out_dir_custom)
+    assert(st.backup_out_dir == "/media/sire/BLOOT_DATA/bloot")
+}
+
+test "ui_state: detects non-bloot Pop_OS + writable USB as unformatted and lists existing volumes" {
+    let pop_usb = BlockDevice {
+        name: "sdb"
+        kname: "sdb"
+        path: "/dev/sdb"
+        dev_type: "disk"
+        size: 32_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "SanDisk Ultra Flair 32GB"
+        serial: "BB998877"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: [
+            BlockDevice {
+                name: "sdb1"
+                kname: "sdb1"
+                path: "/dev/sdb1"
+                dev_type: "part"
+                size: 3_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "iso9660"
+                label: "Pop_OS"
+                pkname: "sdb"
+                mountpoints: ["/media/sire/Pop_OS"]
+                children: []
+            },
+            BlockDevice {
+                name: "sdb2"
+                kname: "sdb2"
+                path: "/dev/sdb2"
+                dev_type: "part"
+                size: 28_000_000_000u64
+                rm: true
+                ro: false
+                tran: ""
+                hotplug: false
+                model: ""
+                serial: ""
+                fstype: "ext4"
+                label: "writable"
+                pkname: "sdb"
+                mountpoints: ["/media/sire/writable"]
+                children: []
+            },
+        ]
+    }
+    let info = inspect_bloot_usb_partitions(pop_usb)
+    assert(!is_bloot_formatted(info))
+    assert(format_existing_labels(info.existing_labels) == "Pop_OS, writable")
+
+    let st = default_app_state("/home/sire")
+    st.devices = classify_usb_candidates([pop_usb], UsbGatePolicy {})
+    let _ = reduce_app_msg(mut st, .SelectDevice { path: "/dev/sdb" })
+    assert(!st.usb_prepared)
+    assert(!st.restore_usb_detected)
+}

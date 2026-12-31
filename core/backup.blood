@@ -479,7 +479,10 @@ priv fn pack_scanned_entries(
     (manifest_entries, total_bytes)
 }
 
-pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, CryptoCodec, FileModes } fails { BlootError } {
+pub fn run_backup_with_progress(
+    opts: BackupOptions,
+    on_progress: |u32, str| -> (),
+) -> BackupSummary needs { std.sys.Fs, CryptoCodec, FileModes } fails { BlootError } {
     if opts.secret.is_empty() {
         fail BlootError.EmptyPassphrase
     }
@@ -490,6 +493,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
     let cipher_name = CryptoCodec.cipher_name()
     let _ = recover_backup_dir(opts.out_dir, ext)?
 
+    on_progress(10u32, "Scanning selected files...")
     let scan = scan_home(opts.home_dir, opts.config)?
     let arc_name = backup_archive_name(ext)
     let arc_path = std.path.join(opts.out_dir, arc_name)
@@ -503,6 +507,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
     let prev_arc = std.path.join(prev_dir, arc_name)
     let prev_man = std.path.join(prev_dir, "manifest.txt")
 
+    on_progress(30u32, "Packing & compressing archive...")
     let pack_res = try pack_scanned_entries(opts.home_dir, scan, stage_path, opts.config.zstd_window_log)
     let (manifest_entries, total_bytes) = match pack_res {
         .Ok(v) => v
@@ -512,6 +517,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
         }
     }
 
+    on_progress(60u32, "Encrypting backup archive...")
     let enc_res = try CryptoCodec.encrypt_file(stage_path, arc_tmp, opts.secret)
     remove_quiet(stage_path)
     if enc_res is .Err(e) {
@@ -536,6 +542,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
         fail e
     }
 
+    on_progress(82u32, "Computing SHA-256 & manifest...")
     let (arc_sha, arc_size) = sha256_file_hex(arc_tmp) catch {
         e => {
             remove_quiet(arc_tmp)
@@ -577,6 +584,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
 
     sync_dir_path(opts.out_dir)?
 
+    on_progress(92u32, "Committing backup atomically to USB...")
     // Snapshot existing valid backup into .prev/ before replacing active names.
     if pair_matches_manifest(arc_path, man_path) {
         std.sys.Fs.make_dir_all(prev_dir) catch {
@@ -613,6 +621,7 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
     remove_tree_quiet(prev_dir)
     sync_dir_path(opts.out_dir)?
 
+    on_progress(100u32, "Backup saved")
     BackupSummary {
         archive_path: arc_path
         manifest_path: man_path
@@ -624,4 +633,8 @@ pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, Cryp
         total_bytes: total_bytes
         skipped_count: scan.skipped.len()
     }
+}
+
+pub fn run_backup(opts: BackupOptions) -> BackupSummary needs { std.sys.Fs, CryptoCodec, FileModes } fails { BlootError } {
+    run_backup_with_progress(opts, |_p, _m| ())?
 }
