@@ -1,0 +1,136 @@
+namespace bloot_core
+
+priv fn extract_image_slice(img_path: str, offset: u64, len: u64, out_path: str) needs { std.sys.Fs } fails { BlootError } {
+    let in_fd = std.sys.Fs.open(img_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let out_fd = std.sys.Fs.open(out_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close_quiet(move in_fd)
+            fail BlootError.Io { err: e }
+        }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let remaining = len
+    let cursor = offset
+    let op_err: Option<BlootError> = .None
+    while remaining > 0u64 {
+        chunk.clear()
+        let take = if remaining < 65536u64 { remaining } else { 65536u64 }
+        let n = std.sys.Fs.read_at(in_fd, cursor, take, mut chunk) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        std.sys.Fs.write_all(out_fd, chunk.view_of()) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        cursor += n
+        remaining -= n
+    }
+    let in_c = try std.sys.Fs.close(move in_fd)
+    if op_err.is_none() {
+        if in_c is .Err(e) {
+            op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move out_fd, move op_err)?
+}
+
+test "layer3 and layer4 unprivileged gpt image fsck dumpe2fs and live ovmf uefi grub loopback boot" {
+    provide { std.sys.Host, std.os.Libc, PosixModes } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_l3_l4_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        // 1. Build a real synthetic ISO with /boot/grub/loopback.cfg
+        let iso_stage = tmp.join("iso_stage")?
+        std.sys.Fs.make_dir_all(std.path.join(iso_stage, "boot/grub"))?
+        std.sys.write_text(
+            std.path.join(iso_stage, "boot/grub/loopback.cfg"),
+            "menuentry 'Synthetic Linux' { echo 'LOOPBACK_LOADED' }\n",
+        )?
+        let seed_iso = tmp.join("alpine-sim.iso")?
+        let _ = run_checked_cmd("xorriso", [
+            "-as", "mkisofs",
+            "-quiet",
+            "-V", "ALPINE_SIM",
+            "-o", seed_iso.clone(),
+            iso_stage,
+        ])?
+
+        // 2. Build a complete 96 MiB GPT UEFI USB disk image (zero sudo!)
+        let disk_img = tmp.join("fake-usb.img")?
+        let selftest_cfg = render_ovmf_selftest_grub_cfg("alpine-sim.iso", "/boot/grub/loopback.cfg")
+        let rep = init_usb_image(UsbImageOptions {
+            image_path: disk_img.clone()
+            total_size_mib: 96u64
+            efi_size_mib: 40u64
+            serial_console: true
+            seed_iso_paths: [seed_iso]
+            custom_grub_cfg: .Some(selftest_cfg)
+        })?
+        assert rep.grub_cfg_valid
+
+        // 3. Layer 3 checks: sfdisk --dump, fsck.vfat -n, e2fsck -fn, dumpe2fs -h feature check!
+        let sf = run_checked_cmd("sfdisk", ["--dump", disk_img.clone()])?
+        assert sf.stdout.contains("label: gpt")
+        assert sf.stdout.contains("BLOOT_EFI")
+        assert sf.stdout.contains("BLOOT_DATA")
+
+        let efi_slice = tmp.join("check_efi.img")?
+        let data_slice = tmp.join("check_data.img")?
+        extract_image_slice(disk_img, rep.efi_offset_bytes, rep.efi_size_bytes, efi_slice)?
+        extract_image_slice(disk_img, rep.data_offset_bytes, rep.data_size_bytes, data_slice)?
+
+        let _ = run_checked_cmd("fsck.vfat", ["-n", efi_slice])?
+        let _ = run_checked_cmd("e2fsck", ["-fn", data_slice.clone()])?
+
+        let dump = run_checked_cmd("dumpe2fs", ["-h", data_slice])?
+        assert dump.stdout.contains("BLOOT_DATA")
+        assert !dump.stdout.contains("metadata_csum_seed")
+        assert !dump.stdout.contains("orphan_file")
+
+        // 4. Layer 4 check: Boot fake-usb.img headlessly under QEMU + OVMF UEFI over USB (qemu-xhci + usb-storage)!
+        let ovmf_code = "/usr/share/OVMF/OVMF_CODE_4M.fd"
+        let ovmf_vars_src = "/usr/share/OVMF/OVMF_VARS_4M.fd"
+        assert std.sys.Fs.exists(ovmf_code)?
+        assert std.sys.Fs.exists(ovmf_vars_src)?
+
+        let ovmf_vars = tmp.join("ovmf_vars.fd")?
+        let _ = std.sys.Fs.copy_file(ovmf_vars_src, ovmf_vars)?
+
+        let qcmd = std.sys.command("timeout")
+        std.sys.arg(mut qcmd, "25")
+        std.sys.arg(mut qcmd, "qemu-system-x86_64")
+        std.sys.arg(mut qcmd, "-machine")
+        std.sys.arg(mut qcmd, "q35")
+        std.sys.arg(mut qcmd, "-m")
+        std.sys.arg(mut qcmd, "512M")
+        std.sys.arg(mut qcmd, "-nographic")
+        std.sys.arg(mut qcmd, "-serial")
+        std.sys.arg(mut qcmd, "stdio")
+        std.sys.arg(mut qcmd, "-monitor")
+        std.sys.arg(mut qcmd, "none")
+        std.sys.arg(mut qcmd, "-no-reboot")
+        std.sys.arg(mut qcmd, "-drive")
+        std.sys.arg(mut qcmd, "if=pflash,format=raw,readonly=on,file=$ovmf_code")
+        std.sys.arg(mut qcmd, "-drive")
+        std.sys.arg(mut qcmd, "if=pflash,format=raw,file=$ovmf_vars")
+        std.sys.arg(mut qcmd, "-drive")
+        std.sys.arg(mut qcmd, "if=none,id=usb0,format=raw,file=$disk_img")
+        std.sys.arg(mut qcmd, "-device")
+        std.sys.arg(mut qcmd, "qemu-xhci")
+        std.sys.arg(mut qcmd, "-device")
+        std.sys.arg(mut qcmd, "usb-storage,drive=usb0")
+
+        let qout = std.sys.Process.run_status(qcmd)?
+        assert qout.stdout.contains("BLOOT_OVMF_LOOPBACK_OK")
+    }
+}

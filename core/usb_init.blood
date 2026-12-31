@@ -1,0 +1,504 @@
+namespace bloot_core
+
+priv const EFI_PART_TYPE_GUID: str = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+priv const LINUX_DATA_PART_TYPE_GUID: str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+priv const SECTOR_SIZE: u64 = 512u64
+priv const SECTORS_PER_MIB: u64 = 2048u64
+
+pub struct UsbInitOptions {
+    pub device_path: str
+    pub confirm_basename: str
+    pub efi_size_mib: u64 = 512u64
+    pub policy: UsbGatePolicy
+    pub serial_console: bool = false
+}
+
+@derive(Eq, Show)
+pub struct UsbInitReport {
+    pub device_path: str
+    pub efi_part: str
+    pub data_part: str
+    pub grub_cfg_valid: bool
+}
+
+pub struct UsbImageOptions {
+    pub image_path: str
+    pub total_size_mib: u64 = 128u64
+    pub efi_size_mib: u64 = 40u64
+    pub serial_console: bool = false
+    pub seed_iso_paths: Vec<str> = []
+    pub custom_grub_cfg: Option<str> = .None
+}
+
+@derive(Eq, Show)
+pub struct UsbImageReport {
+    pub image_path: str
+    pub total_bytes: u64
+    pub efi_offset_bytes: u64
+    pub efi_size_bytes: u64
+    pub data_offset_bytes: u64
+    pub data_size_bytes: u64
+    pub grub_cfg_valid: bool
+}
+
+pub struct AddIsoOptions {
+    pub iso_path: str
+    pub efi_mount: str
+    pub data_mount: str
+    pub expected_sha256: str = ""
+    pub serial_console: bool = false
+}
+
+@derive(Eq, Show)
+pub struct AddIsoReport {
+    pub dest_iso_path: str
+    pub sha256: str
+    pub size_bytes: u64
+    pub profile: IsoBootProfile
+    pub grub_cfg_path: str
+    pub iso_count: u64
+}
+
+pub fn render_gpt_sfdisk_script(efi_size_mib: u64) -> str {
+    let efi_sectors = efi_size_mib * SECTORS_PER_MIB
+    "label: gpt\nstart=2048, size=$efi_sectors, type=$EFI_PART_TYPE_GUID, name=\"$BLOOT_EFI_LABEL\"\ntype=$LINUX_DATA_PART_TYPE_GUID, name=\"$BLOOT_DATA_LABEL\"\n"
+}
+
+priv fn render_exact_image_sfdisk_script(efi_sectors: u64, data_start: u64, data_sectors: u64) -> str {
+    "label: gpt\nstart=2048, size=$efi_sectors, type=$EFI_PART_TYPE_GUID, name=\"$BLOOT_EFI_LABEL\"\nstart=$data_start, size=$data_sectors, type=$LINUX_DATA_PART_TYPE_GUID, name=\"$BLOOT_DATA_LABEL\"\n"
+}
+
+priv fn create_zeroed_file(path: str, len_bytes: u64) needs { std.sys.Fs } fails { BlootError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let op_err: Option<BlootError> = .None
+    std.sys.Fs.truncate(fd, len_bytes) catch {
+        e => op_err = .Some(BlootError.Io { err: e })
+    }
+    close_fd_or_fail(move fd, move op_err)?
+}
+
+priv fn splice_file_into_offset(src_path: str, dst_fd: std.os.Fd, base_offset: u64) needs { std.sys.Fs } fails { BlootError } {
+    let in_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let cursor = base_offset
+    let op_err: Option<BlootError> = .None
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        let _ = std.sys.Fs.write_at(dst_fd, cursor, chunk.view_of()) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        cursor += n
+    }
+    close_fd_or_fail(move in_fd, move op_err)?
+}
+
+priv fn stream_copy_with_sha256(src_path: str, dst_path: str) -> (str, u64) needs { std.sys.Fs } fails { BlootError } {
+    let in_fd = std.sys.Fs.open(src_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let out_fd = std.sys.Fs.open(dst_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
+        e => {
+            std.sys.Fs.close_quiet(move in_fd)
+            fail BlootError.Io { err: e }
+        }
+    }
+    let hasher = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let total: u64 = 0u64
+    let op_err: Option<BlootError> = .None
+    loop {
+        chunk.clear()
+        let n = std.sys.Fs.read_some_max(in_fd, mut chunk, 65536) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher.update(chunk.view_of())
+        std.sys.Fs.write_all(out_fd, chunk.view_of()) catch {
+            e => {
+                op_err = .Some(BlootError.Io { err: e })
+                break
+            }
+        }
+        total += n
+    }
+    if op_err.is_none() {
+        std.sys.Fs.sync(out_fd, std.os.SyncMode.Stable) catch {
+            e => op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    let in_close = try std.sys.Fs.close(move in_fd)
+    if op_err.is_none() {
+        if in_close is .Err(e) {
+            op_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move out_fd, move op_err)?
+    let digest = hasher.finish()
+    (std.enc.hex_32(digest), total)
+}
+
+priv fn umount_quiet(mount_point: str) needs { std.sys.Process } {
+    let ok = match try run_checked_cmd("umount", [mount_point.clone()]) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+    let _ = ok
+}
+
+pub fn run_usb_init(opts: UsbInitOptions) -> UsbInitReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
+    if opts.efi_size_mib < 36u64 {
+        fail BlootError.ConfigInvalid { detail: "efi_size_mib must be at least 36 MiB for FAT32" }
+    }
+    let devices = list_host_block_devices()?
+    let udev = query_host_udev_info(opts.device_path)
+    let validated = validate_usb_target(devices, udev, UsbValidationRequest {
+        target_path: opts.device_path.clone()
+        confirm_basename: opts.confirm_basename.clone()
+        policy: opts.policy
+    })?
+
+    for mp in validated.active_mounts {
+        let _ = run_checked_cmd("umount", [mp.clone()])?
+    }
+
+    let script = render_gpt_sfdisk_script(opts.efi_size_mib)
+    let _ = run_checked_cmd_with_stdin(
+        "sfdisk",
+        ["--wipe", "always", "--wipe-partitions", "always", opts.device_path.clone()],
+        std.bytes.of_str(script).view_of(),
+    )?
+
+    if has_tool("partprobe") {
+        let _ = run_checked_cmd("partprobe", [opts.device_path.clone()])?
+    }
+    if has_tool("udevadm") {
+        let _ = run_checked_cmd("udevadm", ["settle"])?
+    }
+
+    let efi_part = partition_path_for(opts.device_path, 1u32)
+    let data_part = partition_path_for(opts.device_path, 2u32)
+
+    let _ = run_checked_cmd("mkfs.vfat", ["-F", "32", "-n", BLOOT_EFI_LABEL, efi_part.clone()])?
+    let _ = run_checked_cmd("mkfs.ext4", ["-F", "-O", "^metadata_csum_seed,^orphan_file", "-L", BLOOT_DATA_LABEL, data_part.clone()])?
+
+    let work = std.r#test.TempDir.with_prefix("bloot_usb_init_") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    defer { let _ = try std.r#test.TempDir.close(move work) }
+    let efi_mnt = work.join("efi") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let data_mnt = work.join("data") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let early_cfg = work.join("early.cfg") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    std.sys.Fs.make_dir_all(efi_mnt) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    std.sys.Fs.make_dir_all(data_mnt) catch {
+        e => fail BlootError.Io { err: e }
+    }
+
+    // Populate BLOOT_EFI
+    let _ = run_checked_cmd("mount", [efi_part.clone(), efi_mnt.clone()])?
+    let efi_err: Option<BlootError> = .None
+    let efi_boot_dir = std.path.join(efi_mnt, "EFI/BOOT")
+    let grub_dir = std.path.join(efi_mnt, "boot/grub")
+    std.sys.Fs.make_dir_all(efi_boot_dir) catch {
+        e => efi_err = .Some(BlootError.Io { err: e })
+    }
+    if efi_err.is_none() {
+        std.sys.Fs.make_dir_all(grub_dir) catch {
+            e => efi_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    if efi_err.is_none() {
+        build_grub_efi_image(std.path.join(efi_boot_dir, "BOOTX64.EFI"), early_cfg) catch {
+            e => efi_err = .Some(e)
+        }
+    }
+    if efi_err.is_none() {
+        let cfg_text = render_grub_cfg([], opts.serial_console)
+        let cfg_path = std.path.join(grub_dir, "grub.cfg")
+        std.sys.Fs.write_durable(cfg_path, std.bytes.of_str(cfg_text).view_of(), std.os.SyncMode.Stable) catch {
+            e => efi_err = .Some(BlootError.Io { err: e })
+        }
+        if efi_err.is_none() {
+            check_grub_script(cfg_path) catch {
+                e => efi_err = .Some(e)
+            }
+        }
+    }
+    umount_quiet(efi_mnt)
+    if efi_err is .Some(err) {
+        fail err
+    }
+
+    // Populate BLOOT_DATA with world-readable 0755 directories for fresh OS recovery.
+    let _ = run_checked_cmd("mount", [data_part.clone(), data_mnt.clone()])?
+    let data_err: Option<BlootError> = .None
+    let isos_dir = std.path.join(data_mnt, "isos")
+    let bloot_dir = std.path.join(data_mnt, "bloot")
+    std.sys.Fs.make_dir_all(isos_dir) catch {
+        e => data_err = .Some(BlootError.Io { err: e })
+    }
+    if data_err.is_none() {
+        std.sys.Fs.make_dir_all(bloot_dir) catch {
+            e => data_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    if data_err.is_none() {
+        FileModes.chmod_path_nofollow(isos_dir, 0o755u32) catch {
+            e => data_err = .Some(e)
+        }
+    }
+    if data_err.is_none() {
+        FileModes.chmod_path_nofollow(bloot_dir, 0o755u32) catch {
+            e => data_err = .Some(e)
+        }
+    }
+    umount_quiet(data_mnt)
+    if data_err is .Some(err) {
+        fail err
+    }
+
+    UsbInitReport {
+        device_path: opts.device_path.clone()
+        efi_part: efi_part
+        data_part: data_part
+        grub_cfg_valid: true
+    }
+}
+
+pub fn init_usb_image(opts: UsbImageOptions) -> UsbImageReport needs { std.sys.Fs, std.sys.Process, std.sys.Env, FileModes } fails { BlootError } {
+    if opts.efi_size_mib < 36u64 {
+        fail BlootError.ConfigInvalid { detail: "efi_size_mib must be at least 36 MiB for FAT32" }
+    }
+    if opts.total_size_mib < opts.efi_size_mib + 32u64 {
+        fail BlootError.ConfigInvalid { detail: "total_size_mib must be at least efi_size_mib + 32 MiB" }
+    }
+
+    let work = std.r#test.TempDir.with_prefix("bloot_img_") catch {
+        e => fail BlootError.Io { err: e }
+    }
+    defer { let _ = try std.r#test.TempDir.close(move work) }
+
+    let efi_sectors = opts.efi_size_mib * SECTORS_PER_MIB
+    let data_start_sector = 2048u64 + efi_sectors
+    let data_size_mib = opts.total_size_mib - opts.efi_size_mib - 2u64
+    let data_sectors = data_size_mib * SECTORS_PER_MIB
+    let total_bytes = opts.total_size_mib * 1_048_576u64
+    let efi_bytes = efi_sectors * SECTOR_SIZE
+    let data_bytes = data_sectors * SECTOR_SIZE
+
+    let efi_img = work.join("efi.img") catch { e => fail BlootError.Io { err: e } }
+    let data_img = work.join("data.img") catch { e => fail BlootError.Io { err: e } }
+    let early_cfg = work.join("early.cfg") catch { e => fail BlootError.Io { err: e } }
+    let efi_bin = work.join("BOOTX64.EFI") catch { e => fail BlootError.Io { err: e } }
+    let grub_cfg_file = work.join("grub.cfg") catch { e => fail BlootError.Io { err: e } }
+    let data_stage = work.join("data_stage") catch { e => fail BlootError.Io { err: e } }
+    let isos_stage = std.path.join(data_stage, "isos")
+    let bloot_stage = std.path.join(data_stage, "bloot")
+
+    std.sys.Fs.make_dir_all(isos_stage) catch { e => fail BlootError.Io { err: e } }
+    std.sys.Fs.make_dir_all(bloot_stage) catch { e => fail BlootError.Io { err: e } }
+    FileModes.chmod_path_nofollow(isos_stage, 0o755u32)?
+    FileModes.chmod_path_nofollow(bloot_stage, 0o755u32)?
+
+    // Stage any seed ISOs and inspect them for grub.cfg.
+    let inspected: Vec<IsoInspection> = []
+    for seed_iso in opts.seed_iso_paths {
+        let info = inspect_iso_file(seed_iso, "")?
+        let dst = std.path.join(isos_stage, info.iso_filename)
+        let (copied_sha, _) = stream_copy_with_sha256(seed_iso, dst)?
+        if copied_sha != info.sha256 {
+            fail BlootError.IsoChecksumMismatch { expected: info.sha256, actual: copied_sha }
+        }
+        FileModes.chmod_path_nofollow(dst, 0o644u32)?
+        inspected.push(info)
+    }
+
+    // Build standalone UEFI GRUB binary and validated grub.cfg.
+    build_grub_efi_image(efi_bin, early_cfg)?
+    let cfg_text = match opts.custom_grub_cfg {
+        .Some(custom) => custom
+        .None => render_grub_cfg(inspected, opts.serial_console)
+    }
+    std.sys.Fs.write_durable(grub_cfg_file, std.bytes.of_str(cfg_text).view_of(), std.os.SyncMode.Stable) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    check_grub_script(grub_cfg_file)?
+
+    // Build FAT32 BLOOT_EFI partition image using mtools (zero root!).
+    create_zeroed_file(efi_img, efi_bytes)?
+    let _ = run_checked_cmd("mkfs.vfat", ["-F", "32", "-n", BLOOT_EFI_LABEL, efi_img.clone()])?
+    let _ = run_checked_cmd("mmd", ["-i", efi_img.clone(), "::/EFI", "::/EFI/BOOT", "::/boot", "::/boot/grub"])?
+    let _ = run_checked_cmd("mcopy", ["-i", efi_img.clone(), "-o", efi_bin, "::/EFI/BOOT/BOOTX64.EFI"])?
+    let _ = run_checked_cmd("mcopy", ["-i", efi_img.clone(), "-o", grub_cfg_file, "::/boot/grub/grub.cfg"])?
+
+    // Build GRUB-compatible ext4 BLOOT_DATA partition image from staging dir (zero root!).
+    create_zeroed_file(data_img, data_bytes)?
+    let _ = run_checked_cmd(
+        "mkfs.ext4",
+        [
+            "-F",
+            "-O", "^metadata_csum_seed,^orphan_file",
+            "-L", BLOOT_DATA_LABEL,
+            "-d", data_stage,
+            data_img.clone(),
+        ],
+    )?
+
+    // Assemble final GPT disk image and splice both partition images into exact offsets.
+    create_zeroed_file(opts.image_path, total_bytes)?
+    let sfdisk_script = render_exact_image_sfdisk_script(efi_sectors, data_start_sector, data_sectors)
+    let _ = run_checked_cmd_with_stdin("sfdisk", [opts.image_path.clone()], std.bytes.of_str(sfdisk_script).view_of())?
+
+    let efi_offset = 2048u64 * SECTOR_SIZE
+    let data_offset = data_start_sector * SECTOR_SIZE
+    let img_fd = std.sys.Fs.open(opts.image_path, std.sys.OpenHow.ReadWrite) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let splice_err: Option<BlootError> = .None
+    splice_file_into_offset(efi_img, img_fd, efi_offset) catch {
+        e => splice_err = .Some(e)
+    }
+    if splice_err.is_none() {
+        splice_file_into_offset(data_img, img_fd, data_offset) catch {
+            e => splice_err = .Some(e)
+        }
+    }
+    if splice_err.is_none() {
+        std.sys.Fs.sync(img_fd, std.os.SyncMode.Stable) catch {
+            e => splice_err = .Some(BlootError.Io { err: e })
+        }
+    }
+    close_fd_or_fail(move img_fd, move splice_err)?
+
+    UsbImageReport {
+        image_path: opts.image_path.clone()
+        total_bytes: total_bytes
+        efi_offset_bytes: efi_offset
+        efi_size_bytes: efi_bytes
+        data_offset_bytes: data_offset
+        data_size_bytes: data_bytes
+        grub_cfg_valid: true
+    }
+}
+
+pub fn run_add_iso(opts: AddIsoOptions) -> AddIsoReport needs { std.sys.Fs, std.sys.Process, FileModes } fails { BlootError } {
+    // 1. Validate ISO boot support and optional SHA-256 BEFORE copying anything.
+    let info = inspect_iso_file(opts.iso_path, opts.expected_sha256)?
+
+    let isos_dir = std.path.join(opts.data_mount, "isos")
+    let grub_dir = std.path.join(opts.efi_mount, "boot/grub")
+    std.sys.Fs.make_dir_all(isos_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    std.sys.Fs.make_dir_all(grub_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+
+    // 2. Stream copy atomically and re-verify SHA-256 on written bytes.
+    let dest_iso = std.path.join(isos_dir, info.iso_filename)
+    let tmp_iso = "$dest_iso.tmp"
+    let copy_res = try stream_copy_with_sha256(opts.iso_path, tmp_iso)
+    let (copied_sha, copied_size) = match copy_res {
+        .Ok(v) => v
+        .Err(e) => {
+            remove_quiet(tmp_iso)
+            fail e
+        }
+    }
+    if copied_sha != info.sha256 || copied_size != info.size_bytes {
+        remove_quiet(tmp_iso)
+        fail BlootError.IsoChecksumMismatch { expected: info.sha256, actual: copied_sha }
+    }
+    FileModes.chmod_path_nofollow(tmp_iso, 0o644u32) catch {
+        e => {
+            remove_quiet(tmp_iso)
+            fail e
+        }
+    }
+    std.sys.Fs.rename(tmp_iso, dest_iso) catch {
+        e => {
+            remove_quiet(tmp_iso)
+            fail BlootError.Io { err: e }
+        }
+    }
+    sync_dir_path(isos_dir)?
+
+    // 3. Re-scan all ISOs in isos/ sorted deterministically and regenerate grub.cfg atomically.
+    let entries = std.sys.Fs.list(isos_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let iso_names: Vec<str> = []
+    for e in entries {
+        let lower = std.text.ascii_lower_str(e.name)
+        if lower.ends_with(".iso") {
+            iso_names.push(e.name.clone())
+        }
+    }
+    iso_names.sort()
+
+    let all_isos: Vec<IsoInspection> = []
+    for name in iso_names {
+        let full = std.path.join(isos_dir, name)
+        all_isos.push(inspect_iso_file(full, "")?)
+    }
+
+    let grub_cfg_path = std.path.join(grub_dir, "grub.cfg")
+    let grub_cfg_tmp = "$grub_cfg_path.tmp"
+    let cfg_text = render_grub_cfg(all_isos, opts.serial_console)
+    std.sys.Fs.write_durable(grub_cfg_tmp, std.bytes.of_str(cfg_text).view_of(), std.os.SyncMode.Stable) catch {
+        e => {
+            remove_quiet(grub_cfg_tmp)
+            fail BlootError.Io { err: e }
+        }
+    }
+    check_grub_script(grub_cfg_tmp) catch {
+        e => {
+            remove_quiet(grub_cfg_tmp)
+            fail e
+        }
+    }
+    std.sys.Fs.rename(grub_cfg_tmp, grub_cfg_path) catch {
+        e => {
+            remove_quiet(grub_cfg_tmp)
+            fail BlootError.Io { err: e }
+        }
+    }
+    sync_dir_path(grub_dir)?
+
+    AddIsoReport {
+        dest_iso_path: dest_iso
+        sha256: info.sha256
+        size_bytes: info.size_bytes
+        profile: info.profile
+        grub_cfg_path: grub_cfg_path
+        iso_count: all_isos.len()
+    }
+}

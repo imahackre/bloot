@@ -1,0 +1,588 @@
+namespace bloot_core
+
+@derive(Eq, Show, Copy)
+pub enum UsbRefusalReason {
+    InvalidDevicePath
+    DeviceNotFound
+    NotWholeDisk
+    ReadOnlyMedia
+    NotUsbBus
+    NotRemovable
+    BacksSystemMount
+    BacksSwap
+    BacksEncryptedOrLvm
+    UndersizedDevice
+    ConfirmationMismatch
+}
+
+@derive(Eq, Show)
+pub struct BlockDevice {
+    pub name: str
+    pub kname: str
+    pub path: str
+    pub dev_type: str
+    pub size: u64
+    pub rm: bool
+    pub ro: bool
+    pub tran: str
+    pub hotplug: bool
+    pub model: str
+    pub serial: str
+    pub fstype: str
+    pub label: str
+    pub pkname: str
+    pub mountpoints: Vec<str>
+    pub children: Vec<BlockDevice>
+}
+
+@derive(Eq, Show)
+pub struct UdevInfo {
+    pub devtype: str
+    pub id_bus: str
+    pub id_model: str
+    pub id_serial: str
+}
+
+@derive(Eq, Show, Copy)
+pub struct UsbGatePolicy {
+    pub min_size_bytes: u64 = 2_000_000_000u64
+    pub allow_loop_for_test: bool = false
+}
+
+@derive(Eq, Show, Copy)
+pub struct UsbGuards {
+    pub check_path: bool = true
+    pub check_whole_disk: bool = true
+    pub check_read_only: bool = true
+    pub check_usb_bus: bool = true
+    pub check_udev_bus: bool = true
+    pub check_removable: bool = true
+    pub check_system_mounts: bool = true
+    pub check_swap: bool = true
+    pub check_crypt_lvm: bool = true
+    pub check_min_size: bool = true
+    pub check_confirmation: bool = true
+}
+
+pub fn all_usb_guards() -> UsbGuards {
+    UsbGuards {}
+}
+
+@derive(Eq, Show)
+pub struct ValidatedUsbDevice {
+    pub device: BlockDevice
+    pub active_mounts: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct UsbCandidate {
+    pub device: BlockDevice
+    pub eligible: bool
+    pub refusal: Option<UsbRefusalReason>
+    pub detail: str
+}
+
+pub fn partition_path_for(disk_path: str, part_num: u32) -> str {
+    let bs: [u8] = disk_path
+    if bs.len > 0u64 {
+        let last = bs[bs.len - 1u64]
+        if last >= 48u8 && last <= 57u8 {
+            return "${disk_path}p${part_num}"
+        }
+    }
+    "${disk_path}${part_num}"
+}
+
+priv fn json_opt_string_field(obj: std.json.Cursor, key: str) -> str fails { BlootError } {
+    let opt = obj.opt_field(key) catch {
+        e => fail BlootError.Json { err: e }
+    }
+    let .Some(c) = opt else {
+        return ""
+    }
+    let k = c.kind() catch {
+        e => fail BlootError.Json { err: e }
+    }
+    match k {
+        std.json.Kind.Null => ""
+        std.json.Kind.Str => {
+            c.as_str() catch {
+                e => fail BlootError.Json { err: e }
+            }
+        }
+        _ => ""
+    }
+}
+
+priv fn json_opt_bool_field(obj: std.json.Cursor, key: str) -> bool fails { BlootError } {
+    let opt = obj.opt_field(key) catch {
+        e => fail BlootError.Json { err: e }
+    }
+    let .Some(c) = opt else {
+        return false
+    }
+    let k = c.kind() catch {
+        e => fail BlootError.Json { err: e }
+    }
+    match k {
+        std.json.Kind.Bool => {
+            c.as_bool() catch {
+                e => fail BlootError.Json { err: e }
+            }
+        }
+        std.json.Kind.Number => {
+            let n = c.as_u64() catch {
+                e => fail BlootError.Json { err: e }
+            }
+            n != 0u64
+        }
+        std.json.Kind.Str => {
+            let s = c.as_str() catch {
+                e => fail BlootError.Json { err: e }
+            }
+            s == "1" || s == "true"
+        }
+        _ => false
+    }
+}
+
+priv fn json_opt_u64_field(obj: std.json.Cursor, key: str) -> u64 fails { BlootError } {
+    let opt = obj.opt_field(key) catch {
+        e => fail BlootError.Json { err: e }
+    }
+    let .Some(c) = opt else {
+        return 0u64
+    }
+    let k = c.kind() catch {
+        e => fail BlootError.Json { err: e }
+    }
+    match k {
+        std.json.Kind.Number => {
+            c.as_u64() catch {
+                e => fail BlootError.Json { err: e }
+            }
+        }
+        std.json.Kind.Str => {
+            let s = c.as_str() catch {
+                e => fail BlootError.Json { err: e }
+            }
+            let trimmed = s.trim()
+            if trimmed.is_empty() {
+                return 0u64
+            }
+            std.num.parse_u64(trimmed) catch {
+                std.Malformed { .. } => 0u64
+                std.Overflow => 0u64
+            }
+        }
+        _ => 0u64
+    }
+}
+
+priv fn json_parse_mountpoints(obj: std.json.Cursor) -> Vec<str> fails { BlootError } {
+    let out: Vec<str> = []
+    let mps_opt = obj.opt_field("mountpoints") catch {
+        e => fail BlootError.Json { err: e }
+    }
+    if mps_opt is .Some(arr_cur) {
+        let k = arr_cur.kind() catch {
+            e => fail BlootError.Json { err: e }
+        }
+        if k == std.json.Kind.Array {
+            let iter = arr_cur
+            loop {
+                let next_opt = iter.next_elem() catch {
+                    e => fail BlootError.Json { err: e }
+                }
+                let .Some(elem) = next_opt else {
+                    break
+                }
+                let ek = elem.kind() catch {
+                    e => fail BlootError.Json { err: e }
+                }
+                if ek == std.json.Kind.Str {
+                    let mp = elem.as_str() catch {
+                        e => fail BlootError.Json { err: e }
+                    }
+                    if !mp.is_empty() {
+                        out.push(mp)
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        let single = json_opt_string_field(obj, "mountpoint")?
+        if !single.is_empty() {
+            out.push(single)
+        }
+    }
+    out
+}
+
+priv fn parse_block_device_cursor(obj: std.json.Cursor) -> BlockDevice fails { BlootError } {
+    let name = json_opt_string_field(obj, "name")?
+    let kname = json_opt_string_field(obj, "kname")?
+    let raw_path = json_opt_string_field(obj, "path")?
+    let path = if raw_path.is_empty() && !name.is_empty() { "/dev/$name" } else { raw_path }
+    let dev_type = json_opt_string_field(obj, "type")?
+    let size = json_opt_u64_field(obj, "size")?
+    let rm = json_opt_bool_field(obj, "rm")?
+    let ro = json_opt_bool_field(obj, "ro")?
+    let tran = json_opt_string_field(obj, "tran")?
+    let hotplug = json_opt_bool_field(obj, "hotplug")?
+    let model = json_opt_string_field(obj, "model")?.trim()
+    let serial = json_opt_string_field(obj, "serial")?.trim()
+    let fstype = json_opt_string_field(obj, "fstype")?
+    let label = json_opt_string_field(obj, "label")?
+    let pkname = json_opt_string_field(obj, "pkname")?
+    let mountpoints = json_parse_mountpoints(obj)?
+    let children: Vec<BlockDevice> = []
+
+    let ch_opt = obj.opt_field("children") catch {
+        e => fail BlootError.Json { err: e }
+    }
+    if ch_opt is .Some(ch_cur) {
+        let ck = ch_cur.kind() catch {
+            e => fail BlootError.Json { err: e }
+        }
+        if ck == std.json.Kind.Array {
+            let iter = ch_cur
+            loop {
+                let next_opt = iter.next_elem() catch {
+                    e => fail BlootError.Json { err: e }
+                }
+                let .Some(child_cur) = next_opt else {
+                    break
+                }
+                children.push(parse_block_device_cursor(child_cur)?)
+            }
+        }
+    }
+
+    BlockDevice {
+        name: name
+        kname: kname
+        path: path
+        dev_type: dev_type
+        size: size
+        rm: rm
+        ro: ro
+        tran: tran
+        hotplug: hotplug
+        model: model
+        serial: serial
+        fstype: fstype
+        label: label
+        pkname: pkname
+        mountpoints: mountpoints
+        children: children
+    }
+}
+
+pub fn parse_lsblk_json(json_text: str) -> Vec<BlockDevice> fails { BlootError } {
+    let bs: [u8] = json_text
+    let root = std.json.Cursor.new(bs)
+    let devs_cur = root.field("blockdevices") catch {
+        e => fail BlootError.Json { err: e }
+    }
+    let dk = devs_cur.kind() catch {
+        e => fail BlootError.Json { err: e }
+    }
+    if dk != std.json.Kind.Array {
+        fail BlootError.ConfigInvalid { detail: "lsblk JSON 'blockdevices' is not an array" }
+    }
+    let out: Vec<BlockDevice> = []
+    let iter = devs_cur
+    loop {
+        let next_opt = iter.next_elem() catch {
+            e => fail BlootError.Json { err: e }
+        }
+        let .Some(elem) = next_opt else {
+            break
+        }
+        out.push(parse_block_device_cursor(elem)?)
+    }
+    out
+}
+
+pub fn parse_udev_properties(text: str) -> UdevInfo {
+    let devtype = ""
+    let id_bus = ""
+    let id_model = ""
+    let id_serial = ""
+    for raw in text.lines() {
+        let line = raw.trim()
+        if line.starts_with("DEVTYPE=") {
+            devtype = line[8..line.len()].clone()
+        } else if line.starts_with("ID_BUS=") {
+            id_bus = line[7..line.len()].clone()
+        } else if line.starts_with("ID_MODEL=") {
+            id_model = line[9..line.len()].clone()
+        } else if line.starts_with("ID_SERIAL=") {
+            id_serial = line[10..line.len()].clone()
+        }
+    }
+    UdevInfo {
+        devtype: devtype
+        id_bus: id_bus
+        id_model: id_model
+        id_serial: id_serial
+    }
+}
+
+priv fn is_valid_device_path(path: str) -> bool {
+    if !path.starts_with("/dev/") || path.len() <= 5u64 || path.ends_with("/") || path.contains("..") || path.contains("\\") {
+        return false
+    }
+    let rest = path[5..path.len()]
+    let bs: [u8] = rest
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b <= 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn find_device_recursive(devices: Vec<BlockDevice>, target_path: str, is_child: bool) -> Option<(BlockDevice, bool)> {
+    for d in devices {
+        if d.path == target_path {
+            return .Some((d.clone(), is_child))
+        }
+        if find_device_recursive(d.children, target_path, true) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+priv fn is_system_mountpoint(mp: str) -> bool {
+    if mp == "/" || mp == "/home" || mp == "/boot" || mp == "/boot/efi" || mp == "/efi" || mp == "/recovery" || mp == "/usr" || mp == "/var" || mp == "/etc" || mp == "/nix" || mp == "/opt" {
+        return true
+    }
+    if mp.starts_with("/boot/") {
+        return true
+    }
+    false
+}
+
+priv fn inspect_subtree_safety(
+    dev: BlockDevice,
+    is_root: bool,
+    guards: UsbGuards,
+    mut active_mounts: Vec<str>,
+) fails { BlootError } {
+    if !is_root && guards.check_crypt_lvm {
+        let t = std.text.ascii_lower_str(dev.dev_type)
+        if t == "crypt" || t == "lvm" || t.starts_with("raid") {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.BacksEncryptedOrLvm
+                detail: "device contains ${dev.dev_type} volume '${dev.name}'"
+            }
+        }
+    }
+    if guards.check_swap {
+        let fs_l = std.text.ascii_lower_str(dev.fstype)
+        if fs_l == "swap" {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.BacksSwap
+                detail: "device '${dev.path}' contains swap filesystem"
+            }
+        }
+    }
+    for mp in dev.mountpoints {
+        if guards.check_swap && mp == "[SWAP]" {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.BacksSwap
+                detail: "device '${dev.path}' backs active swap"
+            }
+        }
+        if guards.check_system_mounts && is_system_mountpoint(mp) {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.BacksSystemMount
+                detail: "device '${dev.path}' backs system mount '$mp'"
+            }
+        }
+        if !mp.is_empty() && mp != "[SWAP]" {
+            active_mounts.push(mp.clone())
+        }
+    }
+    for ch in dev.children {
+        inspect_subtree_safety(ch, false, guards, mut active_mounts)?
+    }
+}
+
+pub struct UsbValidationRequest {
+    pub target_path: str
+    pub confirm_basename: str
+    pub policy: UsbGatePolicy
+}
+
+pub fn validate_usb_target_with_guards(
+    devices: Vec<BlockDevice>,
+    udev: Option<UdevInfo>,
+    req: UsbValidationRequest,
+    guards: UsbGuards,
+) -> ValidatedUsbDevice fails { BlootError } {
+    if guards.check_path && !is_valid_device_path(req.target_path) {
+        fail BlootError.UsbRefused {
+            reason: UsbRefusalReason.InvalidDevicePath
+            detail: "invalid block device path '${req.target_path}'"
+        }
+    }
+
+    let .Some((dev, is_child)) = find_device_recursive(devices, req.target_path, false) else {
+        fail BlootError.UsbRefused {
+            reason: UsbRefusalReason.DeviceNotFound
+            detail: "block device '${req.target_path}' not found in lsblk"
+        }
+    }
+
+    let dev_type_l = std.text.ascii_lower_str(dev.dev_type)
+    let is_allowed_loop = req.policy.allow_loop_for_test && dev_type_l == "loop"
+
+    if guards.check_whole_disk {
+        if is_child || (dev_type_l != "disk" && !is_allowed_loop) {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.NotWholeDisk
+                detail: "'${dev.path}' has type '${dev.dev_type}' (must be a whole disk)"
+            }
+        }
+        if !is_allowed_loop {
+            if udev is .Some(u) {
+                if !u.devtype.is_empty() && u.devtype != "disk" {
+                    fail BlootError.UsbRefused {
+                        reason: UsbRefusalReason.NotWholeDisk
+                        detail: "udev DEVTYPE is '${u.devtype}' (expected 'disk')"
+                    }
+                }
+            }
+        }
+    }
+
+    if guards.check_read_only && dev.ro {
+        fail BlootError.UsbRefused {
+            reason: UsbRefusalReason.ReadOnlyMedia
+            detail: "device '${dev.path}' is read-only"
+        }
+    }
+
+    if !is_allowed_loop {
+        let tran_l = std.text.ascii_lower_str(dev.tran)
+        if guards.check_usb_bus && tran_l != "usb" {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.NotUsbBus
+                detail: "device '${dev.path}' transport is '${dev.tran}' (expected 'usb')"
+            }
+        }
+        if guards.check_udev_bus {
+            if udev is .Some(u) {
+                let bus_l = std.text.ascii_lower_str(u.id_bus)
+                if bus_l != "usb" {
+                    fail BlootError.UsbRefused {
+                        reason: UsbRefusalReason.NotUsbBus
+                        detail: "udev ID_BUS is '${u.id_bus}' (expected 'usb')"
+                    }
+                }
+            }
+        }
+        if guards.check_removable && !dev.rm {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.NotRemovable
+                detail: "device '${dev.path}' is not marked removable (rm=false)"
+            }
+        }
+    }
+
+    let active_mounts: Vec<str> = []
+    inspect_subtree_safety(dev, true, guards, mut active_mounts)?
+
+    if guards.check_min_size && dev.size < req.policy.min_size_bytes {
+        fail BlootError.UsbRefused {
+            reason: UsbRefusalReason.UndersizedDevice
+            detail: "device '${dev.path}' is ${dev.size} bytes (minimum ${req.policy.min_size_bytes} bytes)"
+        }
+    }
+
+    if guards.check_confirmation {
+        if req.confirm_basename.is_empty() || req.confirm_basename != dev.name {
+            fail BlootError.UsbRefused {
+                reason: UsbRefusalReason.ConfirmationMismatch
+                detail: "confirmation '${req.confirm_basename}' does not match device basename '${dev.name}'"
+            }
+        }
+    }
+
+    ValidatedUsbDevice {
+        device: dev
+        active_mounts: active_mounts
+    }
+}
+
+pub fn validate_usb_target(
+    devices: Vec<BlockDevice>,
+    udev: Option<UdevInfo>,
+    req: UsbValidationRequest,
+) -> ValidatedUsbDevice fails { BlootError } {
+    validate_usb_target_with_guards(devices, udev, req, all_usb_guards())?
+}
+
+pub fn classify_usb_candidates(devices: Vec<BlockDevice>, policy: UsbGatePolicy) -> Vec<UsbCandidate> {
+    let out: Vec<UsbCandidate> = []
+    for d in devices {
+        let req = UsbValidationRequest {
+            target_path: d.path.clone()
+            confirm_basename: d.name.clone()
+            policy: policy
+        }
+        let res = try validate_usb_target(devices, .None, req)
+        match res {
+            .Ok(_) => {
+                out.push(UsbCandidate {
+                    device: d.clone()
+                    eligible: true
+                    refusal: .None
+                    detail: "eligible removable USB disk"
+                })
+            }
+            .Err(BlootError.UsbRefused { reason, detail }) => {
+                out.push(UsbCandidate {
+                    device: d.clone()
+                    eligible: false
+                    refusal: .Some(reason)
+                    detail: detail
+                })
+            }
+            .Err(e) => {
+                out.push(UsbCandidate {
+                    device: d.clone()
+                    eligible: false
+                    refusal: .None
+                    detail: "$e"
+                })
+            }
+        }
+    }
+    out
+}
+
+pub fn list_host_block_devices() -> Vec<BlockDevice> needs { std.sys.Process } fails { BlootError } {
+    let args: Vec<str> = [
+        "--json",
+        "-b",
+        "-o",
+        "NAME,KNAME,PATH,TYPE,SIZE,RM,RO,TRAN,HOTPLUG,MODEL,SERIAL,MOUNTPOINTS,FSTYPE,LABEL,PKNAME",
+    ]
+    let out = run_checked_cmd("lsblk", args)?
+    parse_lsblk_json(out.stdout)?
+}
+
+pub fn query_host_udev_info(device_path: str) -> Option<UdevInfo> needs { std.sys.Process } {
+    let args: Vec<str> = ["info", "--query=property", "--name=$device_path"]
+    match try run_checked_cmd("udevadm", args) {
+        .Ok(out) => .Some(parse_udev_properties(out.stdout))
+        .Err(_) => .None
+    }
+}

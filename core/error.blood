@@ -20,6 +20,12 @@ pub enum BlootError {
     EmptyPassphrase
     ToolMissing { tool: str }
     FileChangedDuringBackup { path: str, expected_len: u64, actual_len: u64 }
+    UsbRefused { reason: UsbRefusalReason, detail: str }
+    IsoChecksumMismatch { expected: str, actual: str }
+    UnsupportedIso { path: str, reason: str }
+    GrubFailed { detail: str }
+    CommandFailed { tool: str, code: u8, stderr: str }
+    Json { err: std.json.Bad }
     Io { err: std.sys.IoError }
     Tar { err: tar.Error }
     ZstdEncode { err: std.compress.zstd.EncodeError }
@@ -110,4 +116,50 @@ pub fn remove_tree_quiet(path: str) needs { std.sys.Fs } {
         .Err(_) => false
     }
     let _ = removed
+}
+
+pub fn run_checked_cmd(tool: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { BlootError } {
+    if !has_tool(tool) {
+        fail BlootError.ToolMissing { tool: tool.clone() }
+    }
+    let cmd = std.sys.command(tool)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => out
+        std.sys.Exit.Code { code } => fail BlootError.CommandFailed { tool: tool.clone(), code: code, stderr: out.stderr }
+        _ => fail BlootError.CommandFailed { tool: tool.clone(), code: 255u8, stderr: out.stderr }
+    }
+}
+
+pub fn run_checked_cmd_with_stdin(tool: str, args: Vec<str>, stdin_data: [u8]) -> std.sys.Output needs { std.sys.Process } fails { BlootError } {
+    if !has_tool(tool) {
+        fail BlootError.ToolMissing { tool: tool.clone() }
+    }
+    let cmd = std.sys.command(tool)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    child.write_all(stdin_data) catch {
+        e => {
+            child.abort()
+            fail BlootError.Io { err: e }
+        }
+    }
+    child.close_stdin()
+    let out = child.close() catch {
+        e => fail BlootError.Io { err: e }
+    }
+    match out.status {
+        std.sys.Exit.Code { code } if code == 0u8 => out
+        std.sys.Exit.Code { code } => fail BlootError.CommandFailed { tool: tool.clone(), code: code, stderr: out.stderr }
+        _ => fail BlootError.CommandFailed { tool: tool.clone(), code: 255u8, stderr: out.stderr }
+    }
 }

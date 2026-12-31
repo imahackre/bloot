@@ -1,8 +1,12 @@
 namespace bloot
 
-test "usage mentions stage 1 commands" {
+test "usage mentions stage 1 and stage 2 commands" {
     let u = usage()
-    assert u.contains("bloot 0.1.0-dev (Stage 1)")
+    assert u.contains("bloot 0.1.0-dev (Stage 2)")
+    assert u.contains("bloot devices")
+    assert u.contains("bloot init")
+    assert u.contains("bloot init-image")
+    assert u.contains("bloot add-iso")
     assert u.contains("bloot scan")
     assert u.contains("bloot backup")
     assert u.contains("bloot verify")
@@ -10,9 +14,34 @@ test "usage mentions stage 1 commands" {
     assert u.contains("bloot config init")
 }
 
-test "cli arg parsing covers stage 1 commands and errors" {
+test "cli arg parsing covers stage 1 and stage 2 commands and errors" {
     assert parse_cli_args([])? == CliCommand.Help
     assert parse_cli_args(["--help"])? == CliCommand.Help
+    assert parse_cli_args(["devices"])? == CliCommand.Devices { allow_loop_for_test: false }
+    assert parse_cli_args(["devices", "--allow-loop-device-for-test"])? == CliCommand.Devices { allow_loop_for_test: true }
+    assert parse_cli_args(["init", "/dev/sdb", "--confirm", "sdb", "--efi-mb", "512", "--serial"])? == CliCommand.UsbInit {
+        device_path: "/dev/sdb"
+        confirm_basename: "sdb"
+        efi_size_mib: 512u64
+        allow_loop_for_test: false
+        serial_console: true
+    }
+    assert parse_cli_args(["init-image", "/tmp/usb.img", "--size-mb", "128", "--efi-mb", "40", "--serial"])? == CliCommand.UsbInitImage {
+        image_path: "/tmp/usb.img"
+        total_size_mib: 128u64
+        efi_size_mib: 40u64
+        serial_console: true
+    }
+    assert parse_cli_args(["add-iso", "pop.iso", "--efi", "/mnt/efi", "--data", "/mnt/data", "--sha256", "abcd"])? == CliCommand.AddIso {
+        iso_path: "pop.iso"
+        efi_mount: "/mnt/efi"
+        data_mount: "/mnt/data"
+        expected_sha256: "abcd"
+        serial_console: false
+    }
+    // init without --confirm must fail usage parsing.
+    assert (try parse_cli_args(["init", "/dev/sdb"])).is_err()
+    assert (try parse_cli_args(["add-iso", "pop.iso"])).is_err()
     assert parse_cli_args(["config", "init", "my.toml"])? == CliCommand.ConfigInit { out_path: "my.toml" }
     assert parse_cli_args(["scan", "--home", "/h", "--config", "/c.toml"])? == CliCommand.Scan {
         home_dir: "/h"
@@ -56,7 +85,7 @@ test "cli arg parsing covers stage 1 commands and errors" {
 }
 
 test "cli end to end in memfs with sim crypto" {
-    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed, bloot_core.NoopModes, bloot_core.SimCrypto } {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Null, std.sys.Clock.Fixed, std.sys.Process.Test, bloot_core.NoopModes, bloot_core.SimCrypto } {
         std.sys.Env.Test.set("HOME", "/home/sire")
         std.sys.Env.Test.set("BLOOT_PASSPHRASE", "cli-test-secret")
 

@@ -1,0 +1,222 @@
+namespace bloot_core
+
+@derive(Eq, Show)
+pub enum IsoBootProfile {
+    LoopbackCfg { cfg_path: str }
+    UbuntuCasper { kernel: str, initrd: str, distro_hint: str }
+    FedoraLive { kernel: str, initrd: str, volume_id: str }
+    ArchIso { kernel: str, initrd: str, volume_id: str }
+    AlpineLive { kernel: str, initrd: str, modloop: str }
+}
+
+@derive(Eq, Show)
+pub struct IsoInspection {
+    pub iso_filename: str
+    pub volume_id: str
+    pub size_bytes: u64
+    pub sha256: str
+    pub profile: IsoBootProfile
+}
+
+pub fn sanitize_iso_filename(name: str) -> str fails { BlootError } {
+    if name.is_empty() || name.contains("/") || name.contains("\\") || name.contains("..") {
+        fail BlootError.UnsafePath { path: name.clone() }
+    }
+    let lower = std.text.ascii_lower_str(name)
+    if !lower.ends_with(".iso") {
+        fail BlootError.UnsupportedIso { path: name.clone(), reason: "file does not end with .iso" }
+    }
+    let bs: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let b = bs[i]
+        if b == 32u8 {
+            out.push_byte(45u8)
+        } else if (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 46u8 || b == 45u8 || b == 95u8 {
+            out.push_byte(b)
+        } else {
+            fail BlootError.UnsafePath { path: name.clone() }
+        }
+    }
+    out.to_str() catch {
+        e => fail BlootError.Utf8 { err: e }
+    }
+}
+
+pub fn parse_xorriso_find_output(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in stdout.lines() {
+        let line = raw.trim()
+        if line.is_empty() {
+            continue
+        }
+        let cleaned = if line.starts_with("'") && line.ends_with("'") && line.len() >= 2u64 {
+            line[1..line.len() - 1].clone()
+        } else {
+            line
+        }
+        if cleaned.starts_with("/") {
+            out.push(cleaned)
+        }
+    }
+    out
+}
+
+pub fn parse_xorriso_pvd_volume_id(stdout: str) -> str {
+    for raw in stdout.lines() {
+        let line = raw.trim()
+        if std.text.ascii_lower_str(line).starts_with("volume id") {
+            let colon_res = try line.find(":")
+            if colon_res is .Ok(pos) {
+                if pos + 1u64 < line.len() {
+                    let val = line[pos + 1u64..line.len()].trim()
+                    if val.starts_with("'") && val.ends_with("'") && val.len() >= 2u64 {
+                        return val[1..val.len() - 1].clone()
+                    }
+                    return val
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn iso_path_basename(p: str) -> str {
+    let parts = p.split("/")
+    if parts.is_empty() {
+        return ""
+    }
+    parts[parts.len() - 1u64].clone()
+}
+
+priv fn iso_path_parent(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() <= 2u64 {
+        return "/"
+    }
+    let acc = ""
+    for i in 1u64..(parts.len() - 1u64) {
+        acc.push("/")
+        acc.push(parts[i])
+    }
+    acc
+}
+
+pub fn detect_iso_profile(iso_name: str, paths: Vec<str>, volume_id: str) -> IsoBootProfile fails { BlootError } {
+    let path_set = Set.new<str>()
+    for p in paths {
+        path_set.insert(p.clone())
+    }
+
+    // Priority 1: Embedded GRUB loopback.cfg
+    if path_set.contains("/boot/grub/loopback.cfg") {
+        return IsoBootProfile.LoopbackCfg { cfg_path: "/boot/grub/loopback.cfg" }
+    }
+    if path_set.contains("/boot/grub2/loopback.cfg") {
+        return IsoBootProfile.LoopbackCfg { cfg_path: "/boot/grub2/loopback.cfg" }
+    }
+
+    // Priority 2: Ubuntu / Pop!_OS casper (including /casper_pop-os_.../)
+    let casper_kernel = ""
+    let casper_initrd = ""
+    let casper_dir = ""
+    for p in paths {
+        let parent = iso_path_parent(p)
+        if parent == "/casper" || parent.starts_with("/casper_") {
+            let base = iso_path_basename(p)
+            if base.starts_with("vmlinuz") && casper_kernel.is_empty() {
+                casper_kernel = p.clone()
+                casper_dir = parent.clone()
+            } else if base.starts_with("initrd") && casper_initrd.is_empty() {
+                casper_initrd = p.clone()
+            }
+        }
+    }
+    if !casper_kernel.is_empty() && !casper_initrd.is_empty() {
+        let hint = if casper_dir.contains("pop-os") || std.text.ascii_lower_str(volume_id).contains("pop") {
+            "Pop!_OS"
+        } else {
+            "Ubuntu"
+        }
+        return IsoBootProfile.UbuntuCasper {
+            kernel: casper_kernel
+            initrd: casper_initrd
+            distro_hint: hint
+        }
+    }
+
+    // Priority 3: Fedora Live
+    if path_set.contains("/images/pxeboot/vmlinuz") && path_set.contains("/images/pxeboot/initrd.img") {
+        return IsoBootProfile.FedoraLive {
+            kernel: "/images/pxeboot/vmlinuz"
+            initrd: "/images/pxeboot/initrd.img"
+            volume_id: volume_id.clone()
+        }
+    }
+    if path_set.contains("/LiveOS/squashfs.img") && path_set.contains("/isolinux/vmlinuz") && path_set.contains("/isolinux/initrd.img") {
+        return IsoBootProfile.FedoraLive {
+            kernel: "/isolinux/vmlinuz"
+            initrd: "/isolinux/initrd.img"
+            volume_id: volume_id.clone()
+        }
+    }
+
+    // Priority 4: Arch Linux archiso
+    if path_set.contains("/arch/boot/x86_64/vmlinuz-linux") && path_set.contains("/arch/boot/x86_64/initramfs-linux.img") {
+        return IsoBootProfile.ArchIso {
+            kernel: "/arch/boot/x86_64/vmlinuz-linux"
+            initrd: "/arch/boot/x86_64/initramfs-linux.img"
+            volume_id: volume_id.clone()
+        }
+    }
+
+    // Priority 5: Alpine Linux live ISO
+    if path_set.contains("/boot/vmlinuz-lts") && path_set.contains("/boot/initramfs-lts") && path_set.contains("/boot/modloop-lts") {
+        return IsoBootProfile.AlpineLive {
+            kernel: "/boot/vmlinuz-lts"
+            initrd: "/boot/initramfs-lts"
+            modloop: "/boot/modloop-lts"
+        }
+    }
+
+    fail BlootError.UnsupportedIso {
+        path: iso_name.clone()
+        reason: "no loopback.cfg or recognized distro layout (Ubuntu/Pop!_OS, Fedora, Arch, Alpine)"
+    }
+}
+
+pub fn inspect_iso_file(iso_path: str, expected_sha256: str) -> IsoInspection needs { std.sys.Fs, std.sys.Process } fails { BlootError } {
+    let st = std.sys.Fs.lstat(iso_path) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    if st.kind != std.sys.FileKind.File {
+        fail BlootError.UnsupportedIso { path: iso_path.clone(), reason: "ISO path is not a regular file" }
+    }
+    let parts = iso_path.split("/")
+    let raw_base = if parts.is_empty() { iso_path.clone() } else { parts[parts.len() - 1u64].clone() }
+    let safe_name = sanitize_iso_filename(raw_base)?
+
+    let (actual_sha, size_bytes) = sha256_file_hex(iso_path)?
+    let trimmed_exp = expected_sha256.trim()
+    if !trimmed_exp.is_empty() {
+        let want_lower = std.text.ascii_lower_str(trimmed_exp)
+        if actual_sha != want_lower {
+            fail BlootError.IsoChecksumMismatch { expected: want_lower, actual: actual_sha }
+        }
+    }
+
+    let find_out = run_checked_cmd("xorriso", ["-indev", iso_path.clone(), "-find", "/", "-maxdepth", "4"])?
+    let pvd_out = run_checked_cmd("xorriso", ["-indev", iso_path.clone(), "-pvd_info"])?
+
+    let paths = parse_xorriso_find_output(find_out.stdout)
+    let volume_id = parse_xorriso_pvd_volume_id(pvd_out.stdout)
+    let profile = detect_iso_profile(safe_name, paths, volume_id)?
+
+    IsoInspection {
+        iso_filename: safe_name
+        volume_id: volume_id
+        size_bytes: size_bytes
+        sha256: actual_sha
+        profile: profile
+    }
+}

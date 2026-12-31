@@ -1,0 +1,401 @@
+namespace bloot_core
+
+priv fn mk_dev(
+    name: str,
+    dev_type: str,
+    size: u64,
+    rm: bool,
+    ro: bool,
+    tran: str,
+    fstype: str,
+    mountpoints: Vec<str>,
+    children: Vec<BlockDevice>,
+) -> BlockDevice {
+    BlockDevice {
+        name: name.clone()
+        kname: name.clone()
+        path: "/dev/$name"
+        dev_type: dev_type.clone()
+        size: size
+        rm: rm
+        ro: ro
+        tran: tran.clone()
+        hotplug: rm
+        model: "TestDrive"
+        serial: "SN-001"
+        fstype: fstype.clone()
+        label: ""
+        pkname: ""
+        mountpoints: mountpoints.clone()
+        children: children.clone()
+    }
+}
+
+priv fn udev_usb_disk() -> UdevInfo {
+    UdevInfo {
+        devtype: "disk"
+        id_bus: "usb"
+        id_model: "SanDisk_Ultra"
+        id_serial: "SanDisk_Ultra_12345"
+    }
+}
+
+priv fn good_usb_disk() -> BlockDevice {
+    mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 15_900_000_000u64, true, false, "", "vfat", ["/media/sire/OLDUSB"], []),
+    ])
+}
+
+test "usb_gate parses real lsblk json legacy strings udev and partition names" {
+    let real_json = """
+{
+   "blockdevices": [
+      {
+         "name": "sda",
+         "kname": "sda",
+         "path": "/dev/sda",
+         "type": "disk",
+         "size": 1000204886016,
+         "rm": false,
+         "ro": false,
+         "tran": "sata",
+         "hotplug": false,
+         "model": "WDC WD10SPZX",
+         "serial": "WD-12345",
+         "mountpoints": [null],
+         "fstype": null,
+         "label": null,
+         "pkname": null,
+         "children": [
+            {
+               "name": "sda1",
+               "kname": "sda1",
+               "path": "/dev/sda1",
+               "type": "part",
+               "size": 4292869632,
+               "rm": false,
+               "ro": false,
+               "tran": null,
+               "hotplug": false,
+               "mountpoints": ["/boot/efi"],
+               "fstype": "vfat",
+               "pkname": "sda"
+            },
+            {
+               "name": "sda3",
+               "kname": "sda3",
+               "path": "/dev/sda3",
+               "type": "part",
+               "size": 991612853760,
+               "rm": false,
+               "ro": false,
+               "tran": null,
+               "hotplug": false,
+               "mountpoints": ["/"],
+               "fstype": "ext4",
+               "pkname": "sda"
+            }
+         ]
+      },
+      {
+         "name": "sdb",
+         "kname": "sdb",
+         "type": "disk",
+         "size": "16000000000",
+         "rm": "1",
+         "ro": "0",
+         "tran": "usb",
+         "hotplug": "1",
+         "mountpoint": null
+      }
+   ]
+}
+"""
+    let devs = parse_lsblk_json(real_json)?
+    assert devs.len() == 2u64
+    assert devs[0].path == "/dev/sda"
+    assert devs[0].children.len() == 2u64
+    assert devs[0].children[0].mountpoints == ["/boot/efi"]
+    assert devs[0].children[1].mountpoints == ["/"]
+    assert devs[1].path == "/dev/sdb"
+    assert devs[1].size == 16_000_000_000u64
+    assert devs[1].rm
+    assert !devs[1].ro
+    assert devs[1].tran == "usb"
+
+    let udev_txt = "DEVTYPE=disk\nID_BUS=usb\nID_MODEL=SanDisk_Ultra\nID_SERIAL=ABC123\n"
+    let u = parse_udev_properties(udev_txt)
+    assert u.devtype == "disk"
+    assert u.id_bus == "usb"
+    assert u.id_model == "SanDisk_Ultra"
+    assert u.id_serial == "ABC123"
+
+    assert partition_path_for("/dev/sdb", 1u32) == "/dev/sdb1"
+    assert partition_path_for("/dev/sdb", 2u32) == "/dev/sdb2"
+    assert partition_path_for("/dev/loop0", 1u32) == "/dev/loop0p1"
+    assert partition_path_for("/dev/loop0", 2u32) == "/dev/loop0p2"
+    assert partition_path_for("/dev/nvme0n1", 1u32) == "/dev/nvme0n1p1"
+}
+
+priv fn refusal_of(res: Result<ValidatedUsbDevice, BlootError>) -> Option<UsbRefusalReason> {
+    match res {
+        .Ok(_) => .None
+        .Err(BlootError.UsbRefused { reason, .. }) => .Some(reason)
+        .Err(_) => .None
+    }
+}
+
+priv fn run_usb_refusal_matrix(guards: UsbGuards, mut rt: verify.ReachTracker) -> bool {
+    let policy = UsbGatePolicy {}
+    let loop_policy = UsbGatePolicy { min_size_bytes: 2_000_000_000u64, allow_loop_for_test: true }
+    let ok = true
+
+    // 1. Internal NVMe root
+    let nvme = mk_dev("nvme0n1", "disk", 512_000_000_000u64, false, false, "nvme", "", [], [
+        mk_dev("nvme0n1p1", "part", 512_000_000u64, false, false, "", "vfat", ["/boot/efi"], []),
+        mk_dev("nvme0n1p2", "part", 500_000_000_000u64, false, false, "", "ext4", ["/"], []),
+    ])
+    let r1 = refusal_of(try validate_usb_target_with_guards([nvme], .None, UsbValidationRequest { target_path: "/dev/nvme0n1", confirm_basename: "nvme0n1", policy: policy }, guards))
+    if !rt.sometimes("refused_not_usb_bus", r1 == .Some(UsbRefusalReason.NotUsbBus)) {
+        if r1.is_none() { ok = false }
+    }
+
+    // 2. Internal SATA root
+    let sata = mk_dev("sda", "disk", 1_000_000_000_000u64, false, false, "sata", "", [], [
+        mk_dev("sda1", "part", 4_000_000_000u64, false, false, "", "vfat", ["/boot/efi"], []),
+        mk_dev("sda2", "part", 4_000_000_000u64, false, false, "", "vfat", ["/recovery"], []),
+        mk_dev("sda3", "part", 990_000_000_000u64, false, false, "", "ext4", ["/"], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([sata], .None, UsbValidationRequest { target_path: "/dev/sda", confirm_basename: "sda", policy: policy }, guards)).is_none() {
+        ok = false
+    }
+
+    // 3. Single partition /dev/sdb1 refused (NotWholeDisk)
+    let r3 = refusal_of(try validate_usb_target_with_guards([good_usb_disk()], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb1", confirm_basename: "sdb1", policy: policy }, guards))
+    let _ = rt.sometimes("refused_not_whole_disk", r3 == .Some(UsbRefusalReason.NotWholeDisk))
+    if r3 != .Some(UsbRefusalReason.NotWholeDisk) { ok = false }
+
+    // 4. USB hosting /
+    let usb_root = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 15_000_000_000u64, true, false, "", "ext4", ["/"], []),
+    ])
+    let r4 = refusal_of(try validate_usb_target_with_guards([usb_root], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_system_mount", r4 == .Some(UsbRefusalReason.BacksSystemMount))
+    if r4 != .Some(UsbRefusalReason.BacksSystemMount) { ok = false }
+
+    // 5. USB hosting /home
+    let usb_home = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 15_000_000_000u64, true, false, "", "ext4", ["/home"], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_home], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksSystemMount) {
+        ok = false
+    }
+
+    // 6. USB hosting /boot/efi
+    let usb_efi = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 512_000_000u64, true, false, "", "vfat", ["/boot/efi"], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_efi], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksSystemMount) {
+        ok = false
+    }
+
+    // 7. USB hosting /boot
+    let usb_boot = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 512_000_000u64, true, false, "", "ext4", ["/boot"], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_boot], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksSystemMount) {
+        ok = false
+    }
+
+    // 8. USB hosting [SWAP]
+    let usb_swap = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 4_000_000_000u64, true, false, "", "swap", ["[SWAP]"], []),
+    ])
+    let r8 = refusal_of(try validate_usb_target_with_guards([usb_swap], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_swap", r8 == .Some(UsbRefusalReason.BacksSwap))
+    if r8 != .Some(UsbRefusalReason.BacksSwap) { ok = false }
+
+    // 9. USB with swap fstype even when unmounted
+    let usb_swap_fs = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 4_000_000_000u64, true, false, "", "swap", [], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_swap_fs], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksSwap) {
+        ok = false
+    }
+
+    // 10. USB with LUKS crypt child backing /
+    let usb_luks = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 15_000_000_000u64, true, false, "", "crypto_LUKS", [], [
+            mk_dev("cryptroot", "crypt", 15_000_000_000u64, false, false, "", "ext4", ["/"], []),
+        ]),
+    ])
+    let r10 = refusal_of(try validate_usb_target_with_guards([usb_luks], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_crypt_lvm", r10 == .Some(UsbRefusalReason.BacksEncryptedOrLvm))
+    if r10 != .Some(UsbRefusalReason.BacksEncryptedOrLvm) { ok = false }
+
+    // 11. USB with LVM child
+    let usb_lvm = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("sdb1", "part", 15_000_000_000u64, true, false, "", "LVM2_member", [], [
+            mk_dev("vg0-home", "lvm", 15_000_000_000u64, false, false, "", "ext4", ["/home"], []),
+        ]),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_lvm], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksEncryptedOrLvm) {
+        ok = false
+    }
+
+    // 12. USB with RAID child
+    let usb_raid = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "usb", "", [], [
+        mk_dev("md0", "raid1", 15_000_000_000u64, false, false, "", "ext4", [], []),
+    ])
+    if refusal_of(try validate_usb_target_with_guards([usb_raid], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.BacksEncryptedOrLvm) {
+        ok = false
+    }
+
+    // 13. Loop device refused without test flag
+    let loop_dev = mk_dev("loop0", "loop", 8_000_000_000u64, false, false, "", "", [], [])
+    if refusal_of(try validate_usb_target_with_guards([loop_dev.clone()], .None, UsbValidationRequest { target_path: "/dev/loop0", confirm_basename: "loop0", policy: policy }, guards)) != .Some(UsbRefusalReason.NotWholeDisk) {
+        ok = false
+    }
+
+    // 14. Loop device accepted WITH allow_loop_for_test + matching confirm
+    let r14 = try validate_usb_target_with_guards([loop_dev], .None, UsbValidationRequest { target_path: "/dev/loop0", confirm_basename: "loop0", policy: loop_policy }, guards)
+    let _ = rt.sometimes("accepted_loop_test", r14.is_ok())
+    if r14.is_err() { ok = false }
+
+    // 15. Read-only media
+    let ro_usb = mk_dev("sdb", "disk", 16_000_000_000u64, true, true, "usb", "", [], [])
+    let r15 = refusal_of(try validate_usb_target_with_guards([ro_usb], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_read_only", r15 == .Some(UsbRefusalReason.ReadOnlyMedia))
+    if r15 != .Some(UsbRefusalReason.ReadOnlyMedia) { ok = false }
+
+    // 16. Undersized USB (1 GB < 2 GB floor)
+    let small_usb = mk_dev("sdb", "disk", 1_000_000_000u64, true, false, "usb", "", [], [])
+    let r16 = refusal_of(try validate_usb_target_with_guards([small_usb], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_undersized", r16 == .Some(UsbRefusalReason.UndersizedDevice))
+    if r16 != .Some(UsbRefusalReason.UndersizedDevice) { ok = false }
+
+    // 17. Non-removable USB (rm=false)
+    let fixed_usb = mk_dev("sdb", "disk", 16_000_000_000u64, false, false, "usb", "", [], [])
+    let r17 = refusal_of(try validate_usb_target_with_guards([fixed_usb], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    let _ = rt.sometimes("refused_not_removable", r17 == .Some(UsbRefusalReason.NotRemovable))
+    if r17 != .Some(UsbRefusalReason.NotRemovable) { ok = false }
+
+    // 18. Non-USB transport with rm=true (e.g. removable SATA bay)
+    let rm_sata = mk_dev("sdb", "disk", 16_000_000_000u64, true, false, "sata", "", [], [])
+    if refusal_of(try validate_usb_target_with_guards([rm_sata], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.NotUsbBus) {
+        ok = false
+    }
+
+    // 19. Udev ID_BUS mismatch (lsblk says usb, udev says ata)
+    let ata_udev = UdevInfo { devtype: "disk", id_bus: "ata", id_model: "SSD", id_serial: "1" }
+    let r19 = refusal_of(try validate_usb_target_with_guards([good_usb_disk()], .Some(ata_udev), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards))
+    if r19 != .Some(UsbRefusalReason.NotUsbBus) { ok = false }
+
+    // 20. Udev DEVTYPE=partition mismatch
+    let part_udev = UdevInfo { devtype: "partition", id_bus: "usb", id_model: "USB", id_serial: "1" }
+    if refusal_of(try validate_usb_target_with_guards([good_usb_disk()], .Some(part_udev), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)) != .Some(UsbRefusalReason.NotWholeDisk) {
+        ok = false
+    }
+
+    // 21-24. Mismatched confirmation strings ("sdc", "", "yes", "/dev/sdb")
+    let bad_confirms: Vec<str> = ["sdc", "", "yes", "/dev/sdb"]
+    for bc in bad_confirms {
+        let rc = refusal_of(try validate_usb_target_with_guards([good_usb_disk()], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: bc.clone(), policy: policy }, guards))
+        let _ = rt.sometimes("refused_confirm", rc == .Some(UsbRefusalReason.ConfirmationMismatch))
+        if rc != .Some(UsbRefusalReason.ConfirmationMismatch) { ok = false }
+    }
+
+    // 25. Invalid device path (traversal / non-/dev/) and missing device
+    let evil_dev = BlockDevice {
+        name: "evil"
+        kname: "evil"
+        path: "/tmp/fake_usb"
+        dev_type: "disk"
+        size: 16_000_000_000u64
+        rm: true
+        ro: false
+        tran: "usb"
+        hotplug: true
+        model: "Fake"
+        serial: "0"
+        fstype: ""
+        label: ""
+        pkname: ""
+        mountpoints: []
+        children: []
+    }
+    let r25 = refusal_of(try validate_usb_target_with_guards([evil_dev], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/tmp/fake_usb", confirm_basename: "evil", policy: policy }, guards))
+    let _ = rt.sometimes("refused_invalid_path", r25 == .Some(UsbRefusalReason.InvalidDevicePath))
+    if r25 != .Some(UsbRefusalReason.InvalidDevicePath) { ok = false }
+
+    let r25b = refusal_of(try validate_usb_target_with_guards([good_usb_disk()], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdz", confirm_basename: "sdz", policy: policy }, guards))
+    let _ = rt.sometimes("refused_not_found", r25b == .Some(UsbRefusalReason.DeviceNotFound))
+    if r25b != .Some(UsbRefusalReason.DeviceNotFound) { ok = false }
+
+    // 26. Valid removable 16 GB USB passes and reports non-system active mount
+    let r26 = try validate_usb_target_with_guards([good_usb_disk()], .Some(udev_usb_disk()), UsbValidationRequest { target_path: "/dev/sdb", confirm_basename: "sdb", policy: policy }, guards)
+    let _ = rt.sometimes("accepted_valid_usb", r26.is_ok())
+    match r26 {
+        .Ok(val) => {
+            if val.device.name != "sdb" || val.active_mounts != ["/media/sire/OLDUSB"] {
+                ok = false
+            }
+        }
+        .Err(_) => ok = false
+    }
+
+    ok
+}
+
+priv fn mutant_proof_for(name: str, guards: UsbGuards) -> verify.Proof<()> {
+    verify.check(verify.TrialOptions { seed: 42u64, trials: 1u64, name: name.clone() }) { mut t =>
+        let _ = t.pick(2u64)
+        let rt = verify.ReachTracker.new()
+        run_usb_refusal_matrix(guards, mut rt)
+    }
+}
+
+test "usb_gate 26-case refusal matrix reachability and 11-guard mutation gate" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(verify.ReachKind.Sometimes, "refused_not_usb_bus")
+    rt.expect(verify.ReachKind.Sometimes, "refused_not_whole_disk")
+    rt.expect(verify.ReachKind.Sometimes, "refused_system_mount")
+    rt.expect(verify.ReachKind.Sometimes, "refused_swap")
+    rt.expect(verify.ReachKind.Sometimes, "refused_crypt_lvm")
+    rt.expect(verify.ReachKind.Sometimes, "refused_read_only")
+    rt.expect(verify.ReachKind.Sometimes, "refused_undersized")
+    rt.expect(verify.ReachKind.Sometimes, "refused_not_removable")
+    rt.expect(verify.ReachKind.Sometimes, "refused_confirm")
+    rt.expect(verify.ReachKind.Sometimes, "refused_invalid_path")
+    rt.expect(verify.ReachKind.Sometimes, "refused_not_found")
+    rt.expect(verify.ReachKind.Sometimes, "accepted_loop_test")
+    rt.expect(verify.ReachKind.Sometimes, "accepted_valid_usb")
+
+    assert run_usb_refusal_matrix(all_usb_guards(), mut rt)
+    rt.assert_all()
+
+    // Classify candidates distinguishes eligible USB from locked internal disk.
+    let sda = mk_dev("sda", "disk", 500_000_000_000u64, false, false, "sata", "", [], [
+        mk_dev("sda1", "part", 500_000_000_000u64, false, false, "", "ext4", ["/"], []),
+    ])
+    let cands = classify_usb_candidates([sda, good_usb_disk()], UsbGatePolicy {})
+    assert cands.len() == 2u64
+    assert !cands[0].eligible
+    assert cands[1].eligible
+
+    // Mutation gate: removing ANY ONE of the 11 safety guards must break the matrix!
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("drop_check_path", mutant_proof_for("m_path", UsbGuards { check_path: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_whole_disk", mutant_proof_for("m_whole", UsbGuards { check_whole_disk: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_read_only", mutant_proof_for("m_ro", UsbGuards { check_read_only: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_usb_bus", mutant_proof_for("m_bus", UsbGuards { check_usb_bus: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_udev_bus", mutant_proof_for("m_udev", UsbGuards { check_udev_bus: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_removable", mutant_proof_for("m_rm", UsbGuards { check_removable: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_system_mounts", mutant_proof_for("m_sys", UsbGuards { check_system_mounts: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_swap", mutant_proof_for("m_swap", UsbGuards { check_swap: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_crypt_lvm", mutant_proof_for("m_crypt", UsbGuards { check_crypt_lvm: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_min_size", mutant_proof_for("m_size", UsbGuards { check_min_size: false }), verify.BreakOptions {}),
+        verify.breaks("drop_check_confirmation", mutant_proof_for("m_confirm", UsbGuards { check_confirmation: false }), verify.BreakOptions {}),
+    ]
+    verify.assert_all_break(checks)
+}

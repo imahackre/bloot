@@ -1,0 +1,185 @@
+namespace bloot_core
+
+test "iso_profile detects loopback ubuntu popos fedora arch alpine and refuses unknown" {
+    // 1. loopback.cfg takes precedence over distro paths
+    let p_loop = detect_iso_profile("ubuntu.iso", [
+        "/casper/vmlinuz",
+        "/casper/initrd",
+        "/boot/grub/loopback.cfg",
+    ], "UBUNTU_24_04")?
+    assert p_loop == IsoBootProfile.LoopbackCfg { cfg_path: "/boot/grub/loopback.cfg" }
+
+    // 2. grub2/loopback.cfg
+    let p_loop2 = detect_iso_profile("distro.iso", ["/boot/grub2/loopback.cfg"], "DISTRO")?
+    assert p_loop2 == IsoBootProfile.LoopbackCfg { cfg_path: "/boot/grub2/loopback.cfg" }
+
+    // 3. Ubuntu casper
+    let p_ubu = detect_iso_profile("ubuntu.iso", ["/casper/vmlinuz", "/casper/initrd.lz"], "UBUNTU")?
+    assert p_ubu == IsoBootProfile.UbuntuCasper {
+        kernel: "/casper/vmlinuz"
+        initrd: "/casper/initrd.lz"
+        distro_hint: "Ubuntu"
+    }
+
+    // 4. Pop!_OS versioned casper_pop-os_* directory
+    let p_pop = detect_iso_profile("pop-os.iso", [
+        "/casper_pop-os_24.04_amd64_intel/vmlinuz.efi",
+        "/casper_pop-os_24.04_amd64_intel/initrd.gz",
+    ], "Pop_OS 24.04")?
+    assert p_pop == IsoBootProfile.UbuntuCasper {
+        kernel: "/casper_pop-os_24.04_amd64_intel/vmlinuz.efi"
+        initrd: "/casper_pop-os_24.04_amd64_intel/initrd.gz"
+        distro_hint: "Pop!_OS"
+    }
+
+    // 5. Fedora Live
+    let p_fed = detect_iso_profile("fedora.iso", [
+        "/images/pxeboot/vmlinuz",
+        "/images/pxeboot/initrd.img",
+    ], "Fedora-WS-Live-41")?
+    assert p_fed == IsoBootProfile.FedoraLive {
+        kernel: "/images/pxeboot/vmlinuz"
+        initrd: "/images/pxeboot/initrd.img"
+        volume_id: "Fedora-WS-Live-41"
+    }
+
+    // 6. Arch Linux archiso
+    let p_arch = detect_iso_profile("archlinux.iso", [
+        "/arch/boot/x86_64/vmlinuz-linux",
+        "/arch/boot/x86_64/initramfs-linux.img",
+    ], "ARCH_202612")?
+    assert p_arch == IsoBootProfile.ArchIso {
+        kernel: "/arch/boot/x86_64/vmlinuz-linux"
+        initrd: "/arch/boot/x86_64/initramfs-linux.img"
+        volume_id: "ARCH_202612"
+    }
+
+    // 7. Alpine Linux live
+    let p_alp = detect_iso_profile("alpine.iso", [
+        "/boot/vmlinuz-lts",
+        "/boot/initramfs-lts",
+        "/boot/modloop-lts",
+    ], "ALPINE_3_21")?
+    assert p_alp == IsoBootProfile.AlpineLive {
+        kernel: "/boot/vmlinuz-lts"
+        initrd: "/boot/initramfs-lts"
+        modloop: "/boot/modloop-lts"
+    }
+
+    // 8. Unsupported random ISO fails explicitly
+    let bad = try detect_iso_profile("mystery.iso", ["/README.txt", "/data/blob.bin"], "MYSTERY")
+    let is_unsup = match bad {
+        .Err(BlootError.UnsupportedIso { .. }) => true
+        _ => false
+    }
+    assert is_unsup
+
+    // Filename sanitization
+    assert sanitize_iso_filename("Pop OS 24.04.iso")? == "Pop-OS-24.04.iso"
+    assert (try sanitize_iso_filename("bad;rm.iso")).is_err()
+    assert (try sanitize_iso_filename("../escape.iso")).is_err()
+    assert (try sanitize_iso_filename("not_an_iso.txt")).is_err()
+}
+
+priv fn make_synthetic_iso(stage_dir: str, out_iso: str, vol_id: str) needs { std.sys.Process } fails { BlootError } {
+    let _ = run_checked_cmd("xorriso", [
+        "-as", "mkisofs",
+        "-quiet",
+        "-V", vol_id.clone(),
+        "-o", out_iso.clone(),
+        stage_dir.clone(),
+    ])?
+}
+
+test "iso_grub real xorriso inspection add-iso and grub-script-check" {
+    provide { std.sys.Host, std.os.Libc, PosixModes } {
+        let tmp = std.r#test.TempDir.with_prefix("bloot_s2_iso_")?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+
+        let efi_mnt = tmp.join("efi")?
+        let data_mnt = tmp.join("data")?
+        std.sys.Fs.make_dir_all(efi_mnt)?
+        std.sys.Fs.make_dir_all(data_mnt)?
+
+        // 1. Unsupported ISO must be refused before copying anything.
+        let s_bad = tmp.join("stage_bad")?
+        std.sys.Fs.make_dir_all(s_bad)?
+        std.sys.write_text(std.path.join(s_bad, "readme.txt"), "not bootable")?
+        let bad_iso = tmp.join("unknown.iso")?
+        make_synthetic_iso(s_bad, bad_iso, "UNKNOWN")?
+        let bad_res = try run_add_iso(AddIsoOptions {
+            iso_path: bad_iso
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+        })
+        let bad_ok = match bad_res {
+            .Err(BlootError.UnsupportedIso { .. }) => true
+            _ => false
+        }
+        assert bad_ok
+        assert !std.sys.Fs.exists(std.path.join(data_mnt, "isos/unknown.iso"))?
+
+        // 2. loopback.cfg ISO with SHA-256 mismatch refused, then exact SHA-256 accepted.
+        let s_loop = tmp.join("stage_loop")?
+        std.sys.Fs.make_dir_all(std.path.join(s_loop, "boot/grub"))?
+        std.sys.write_text(std.path.join(s_loop, "boot/grub/loopback.cfg"), "menuentry 'Demo' { echo ok }\n")?
+        let loop_iso = tmp.join("ubuntu-loop.iso")?
+        make_synthetic_iso(s_loop, loop_iso, "UBU_LOOP")?
+        let (loop_sha, _) = sha256_file_hex(loop_iso)?
+
+        let mismatch_res = try run_add_iso(AddIsoOptions {
+            iso_path: loop_iso.clone()
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+            expected_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+        })
+        let is_mismatch = match mismatch_res {
+            .Err(BlootError.IsoChecksumMismatch { .. }) => true
+            _ => false
+        }
+        assert is_mismatch
+
+        let rep1 = run_add_iso(AddIsoOptions {
+            iso_path: loop_iso
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+            expected_sha256: loop_sha
+            serial_console: true
+        })?
+        assert rep1.iso_count == 1u64
+        assert rep1.profile == IsoBootProfile.LoopbackCfg { cfg_path: "/boot/grub/loopback.cfg" }
+
+        // 3. Add Pop!_OS casper ISO and Arch ISO; verify multi-entry grub.cfg passes grub-script-check!
+        let s_pop = tmp.join("stage_pop")?
+        std.sys.Fs.make_dir_all(std.path.join(s_pop, "casper_pop-os_24.04_amd64_intel"))?
+        std.sys.write_text(std.path.join(s_pop, "casper_pop-os_24.04_amd64_intel/vmlinuz.efi"), "k")?
+        std.sys.write_text(std.path.join(s_pop, "casper_pop-os_24.04_amd64_intel/initrd.gz"), "i")?
+        let pop_iso = tmp.join("pop-os-24.04.iso")?
+        make_synthetic_iso(s_pop, pop_iso, "POP_OS_2404")?
+
+        let s_arch = tmp.join("stage_arch")?
+        std.sys.Fs.make_dir_all(std.path.join(s_arch, "arch/boot/x86_64"))?
+        std.sys.write_text(std.path.join(s_arch, "arch/boot/x86_64/vmlinuz-linux"), "k")?
+        std.sys.write_text(std.path.join(s_arch, "arch/boot/x86_64/initramfs-linux.img"), "i")?
+        let arch_iso = tmp.join("archlinux.iso")?
+        make_synthetic_iso(s_arch, arch_iso, "ARCH_202612")?
+
+        let _ = run_add_iso(AddIsoOptions {
+            iso_path: pop_iso
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+        })?
+        let rep3 = run_add_iso(AddIsoOptions {
+            iso_path: arch_iso
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+        })?
+        assert rep3.iso_count == 3u64
+        let cfg = std.sys.Fs.read_text(rep3.grub_cfg_path)?
+        assert cfg.contains("ubuntu-loop.iso")
+        assert cfg.contains("pop-os-24.04.iso")
+        assert cfg.contains("archlinux.iso")
+        assert cfg.contains("archisolabel=ARCH_202612")
+        check_grub_script(rep3.grub_cfg_path)?
+    }
+}
