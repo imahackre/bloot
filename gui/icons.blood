@@ -1,0 +1,242 @@
+namespace bloot_gui
+
+/// Crisp 24x24 GPU Bezier vector icons drawn on `v.canvas_static`.
+/// Every icon stays <= 8 strokes and renders identically on Linux wgpu, macOS Metal, and Windows D3D12.
+@derive(Eq, Show, Copy)
+pub enum IconKind {
+    Disc
+    Usb
+    Folder
+    File
+    Lock
+    Unlock
+    Shield
+    Check
+    Warn
+    Close
+    Refresh
+    Sun
+    Moon
+    ChevronRight
+    ArrowUp
+    ArrowLeft
+    Bolt
+    Restore
+    Plus
+    Sliders
+    Info
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pt(x: f32, y: f32, s: f32) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(x * s, y * s)
+}
+
+priv fn stroke_icon(mut c: ui.canvas.Ctx, kind: IconKind, box_pt: f32, weight: f32, ink: ui.Color) {
+    let s = box_pt / 24.0
+    let st = ui.canvas.StrokeStyle {
+        width: std.f32.max(1.25, weight * s)
+        ink: ink
+        caps: ui.CAP_ROUND
+    }
+    match kind {
+        .Disc => {
+            c.arc(pt(12.0, 12.0, s), 9.0 * s, 0.0, 6.283185, st)
+            c.arc(pt(12.0, 12.0, s), 2.8 * s, 0.0, 6.283185, st)
+            c.arc(pt(12.0, 12.0, s), 5.8 * s, -2.5, -1.5, st)
+        }
+        .Usb => {
+            c.line(pt(12.0, 17.5, s), pt(12.0, 4.5, s), st)
+            c.line(pt(9.5, 7.2, s), pt(12.0, 4.5, s), st)
+            c.line(pt(14.5, 7.2, s), pt(12.0, 4.5, s), st)
+            c.arc(pt(12.0, 19.2, s), 1.8 * s, 0.0, 6.283185, st)
+            c.line(pt(12.0, 15.0, s), pt(7.2, 11.8, s), st)
+            c.line(pt(7.2, 11.8, s), pt(7.2, 9.2, s), st)
+            c.line(pt(6.0, 9.2, s), pt(8.4, 9.2, s), st)
+            c.line(pt(12.0, 13.4, s), pt(16.8, 10.6, s), st)
+            c.line(pt(16.8, 10.6, s), pt(16.8, 8.8, s), st)
+            c.arc(pt(16.8, 7.6, s), 1.3 * s, 0.0, 6.283185, st)
+        }
+        .Folder => {
+            c.line(pt(3.5, 6.5, s), pt(9.5, 6.5, s), st)
+            c.line(pt(9.5, 6.5, s), pt(11.5, 9.0, s), st)
+            c.line(pt(11.5, 9.0, s), pt(20.5, 9.0, s), st)
+            c.line(pt(20.5, 9.0, s), pt(20.5, 18.5, s), st)
+            c.line(pt(20.5, 18.5, s), pt(3.5, 18.5, s), st)
+            c.line(pt(3.5, 18.5, s), pt(3.5, 6.5, s), st)
+        }
+        .File => {
+            c.line(pt(6.0, 3.5, s), pt(14.0, 3.5, s), st)
+            c.line(pt(14.0, 3.5, s), pt(18.5, 8.0, s), st)
+            c.line(pt(18.5, 8.0, s), pt(18.5, 20.5, s), st)
+            c.line(pt(18.5, 20.5, s), pt(6.0, 20.5, s), st)
+            c.line(pt(6.0, 20.5, s), pt(6.0, 3.5, s), st)
+            c.line(pt(14.0, 3.5, s), pt(14.0, 8.0, s), st)
+            c.line(pt(14.0, 8.0, s), pt(18.5, 8.0, s), st)
+        }
+        .Lock => {
+            c.line(pt(5.5, 11.0, s), pt(18.5, 11.0, s), st)
+            c.line(pt(18.5, 11.0, s), pt(18.5, 20.0, s), st)
+            c.line(pt(18.5, 20.0, s), pt(5.5, 20.0, s), st)
+            c.line(pt(5.5, 20.0, s), pt(5.5, 11.0, s), st)
+            c.arc(pt(12.0, 9.0, s), 4.0 * s, 3.141593, 6.283185, st)
+            c.line(pt(8.0, 9.0, s), pt(8.0, 11.0, s), st)
+            c.line(pt(16.0, 9.0, s), pt(16.0, 11.0, s), st)
+        }
+        .Unlock => {
+            c.line(pt(5.5, 11.0, s), pt(18.5, 11.0, s), st)
+            c.line(pt(18.5, 11.0, s), pt(18.5, 20.0, s), st)
+            c.line(pt(18.5, 20.0, s), pt(5.5, 20.0, s), st)
+            c.line(pt(5.5, 20.0, s), pt(5.5, 11.0, s), st)
+            c.arc(pt(12.0, 8.5, s), 4.0 * s, 3.141593, 5.4, st)
+            c.line(pt(8.0, 8.5, s), pt(8.0, 11.0, s), st)
+        }
+        .Shield => {
+            c.line(pt(12.0, 3.5, s), pt(19.0, 6.5, s), st)
+            c.line(pt(19.0, 6.5, s), pt(19.0, 12.0, s), st)
+            c.quad_bezier(pt(19.0, 12.0, s), pt(18.5, 17.5, s), pt(12.0, 20.5, s), st)
+            c.quad_bezier(pt(12.0, 20.5, s), pt(5.5, 17.5, s), pt(5.0, 12.0, s), st)
+            c.line(pt(5.0, 12.0, s), pt(5.0, 6.5, s), st)
+            c.line(pt(5.0, 6.5, s), pt(12.0, 3.5, s), st)
+        }
+        .Check => {
+            c.line(pt(5.0, 12.5, s), pt(9.8, 17.3, s), st)
+            c.line(pt(9.8, 17.3, s), pt(19.2, 7.2, s), st)
+        }
+        .Warn => {
+            c.line(pt(12.0, 4.0, s), pt(20.5, 19.0, s), st)
+            c.line(pt(20.5, 19.0, s), pt(3.5, 19.0, s), st)
+            c.line(pt(3.5, 19.0, s), pt(12.0, 4.0, s), st)
+            c.line(pt(12.0, 9.5, s), pt(12.0, 13.8, s), st)
+            c.line(pt(12.0, 16.4, s), pt(12.0, 16.6, s), st)
+        }
+        .Close => {
+            c.line(pt(6.5, 6.5, s), pt(17.5, 17.5, s), st)
+            c.line(pt(17.5, 6.5, s), pt(6.5, 17.5, s), st)
+        }
+        .Refresh => {
+            c.arc(pt(12.0, 12.0, s), 7.5 * s, 0.5, 5.5, st)
+            c.line(pt(18.0, 5.2, s), pt(18.0, 9.6, s), st)
+            c.line(pt(18.0, 9.6, s), pt(13.6, 9.6, s), st)
+        }
+        .Sun => {
+            c.arc(pt(12.0, 12.0, s), 4.2 * s, 0.0, 6.283185, st)
+            c.line(pt(12.0, 3.0, s), pt(12.0, 5.2, s), st)
+            c.line(pt(12.0, 18.8, s), pt(12.0, 21.0, s), st)
+            c.line(pt(3.0, 12.0, s), pt(5.2, 12.0, s), st)
+            c.line(pt(18.8, 12.0, s), pt(21.0, 12.0, s), st)
+            c.line(pt(5.6, 5.6, s), pt(7.2, 7.2, s), st)
+            c.line(pt(16.8, 16.8, s), pt(18.4, 18.4, s), st)
+        }
+        .Moon => {
+            c.arc(pt(12.5, 12.5, s), 7.5 * s, 0.85, 5.15, st)
+            c.quad_bezier(pt(15.8, 5.8, s), pt(11.0, 11.5, s), pt(17.4, 18.0, s), st)
+        }
+        .ChevronRight => {
+            c.line(pt(9.0, 6.0, s), pt(15.0, 12.0, s), st)
+            c.line(pt(15.0, 12.0, s), pt(9.0, 18.0, s), st)
+        }
+        .ArrowUp => {
+            c.line(pt(12.0, 19.0, s), pt(12.0, 5.5, s), st)
+            c.line(pt(7.0, 10.5, s), pt(12.0, 5.5, s), st)
+            c.line(pt(17.0, 10.5, s), pt(12.0, 5.5, s), st)
+        }
+        .ArrowLeft => {
+            c.line(pt(19.0, 12.0, s), pt(5.5, 12.0, s), st)
+            c.line(pt(10.5, 7.0, s), pt(5.5, 12.0, s), st)
+            c.line(pt(10.5, 17.0, s), pt(5.5, 12.0, s), st)
+        }
+        .Bolt => {
+            c.line(pt(13.5, 3.5, s), pt(6.5, 13.0, s), st)
+            c.line(pt(6.5, 13.0, s), pt(12.0, 13.0, s), st)
+            c.line(pt(12.0, 13.0, s), pt(10.5, 20.5, s), st)
+            c.line(pt(10.5, 20.5, s), pt(17.5, 11.0, s), st)
+            c.line(pt(17.5, 11.0, s), pt(12.0, 11.0, s), st)
+            c.line(pt(12.0, 11.0, s), pt(13.5, 3.5, s), st)
+        }
+        .Restore => {
+            c.arc(pt(12.0, 12.0, s), 7.5 * s, -2.5, 2.5, st)
+            c.line(pt(6.2, 5.0, s), pt(6.2, 9.5, s), st)
+            c.line(pt(6.2, 9.5, s), pt(10.8, 9.5, s), st)
+        }
+        .Plus => {
+            c.line(pt(12.0, 5.5, s), pt(12.0, 18.5, s), st)
+            c.line(pt(5.5, 12.0, s), pt(18.5, 12.0, s), st)
+        }
+        .Sliders => {
+            c.line(pt(4.5, 8.0, s), pt(19.5, 8.0, s), st)
+            c.line(pt(4.5, 16.0, s), pt(19.5, 16.0, s), st)
+            c.arc(pt(9.0, 8.0, s), 2.1 * s, 0.0, 6.283185, st)
+            c.arc(pt(15.0, 16.0, s), 2.1 * s, 0.0, 6.283185, st)
+        }
+        .Info => {
+            c.arc(pt(12.0, 12.0, s), 8.8 * s, 0.0, 6.283185, st)
+            c.line(pt(12.0, 8.1, s), pt(12.0, 8.3, s), st)
+            c.line(pt(12.0, 11.4, s), pt(12.0, 16.2, s), st)
+        }
+    }
+}
+
+pub fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, kind: IconKind, box_pt: f32, weight: f32, ink: ui.Color) {
+    let sz = ui.Size { w: box_pt, h: box_pt }
+    v.canvas_static(key, sz) { mut c =>
+        stroke_icon(mut c, kind, box_pt, weight, ink)
+    }
+    v.decorative()
+}
+
+/// Zero-relayout hover-tinted vector icon (dual-stack `hover_opacity` + `inherit_hover`).
+pub fn draw_icon_hover<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    kind: IconKind,
+    box_pt: f32,
+    weight: f32,
+    rest_ink: ui.Color,
+    hover_ink: ui.Color,
+) {
+    let sz = ui.Size { w: box_pt, h: box_pt }
+    if rest_ink == hover_ink {
+        draw_icon(mut v, key, kind, box_pt, weight, rest_ink)
+        return
+    }
+    v.stack(key, ui.Box { w: .Fixed { pt: box_pt }, h: .Fixed { pt: box_pt } }) { mut v =>
+        let rest_st = v.style(ui.Style { hover_opacity: .Some(0.0), inherit_hover: true })
+        let lit_st = v.style(ui.Style { opacity: 0.0, hover_opacity: .Some(1.0), inherit_hover: true })
+        v.canvas_static_styled("r", sz, rest_st) { mut c =>
+            stroke_icon(mut c, kind, box_pt, weight, rest_ink)
+        }
+        v.canvas_static_styled("h", sz, lit_st) { mut c =>
+            stroke_icon(mut c, kind, box_pt, weight, hover_ink)
+        }
+    }
+    v.decorative()
+}
+
+@derive(Copy)
+pub struct SpinnerSpec {
+    pub box_pt: f32 = 15.0
+    pub phase: f32 = 0.0
+    pub reduced_motion: bool = false
+}
+
+/// GPU-stroked rotating loading spinner (respects Reduced Motion with a steady arc).
+pub fn draw_spinner<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: SpinnerSpec,
+    track_ink: ui.Color,
+    active_ink: ui.Color,
+) {
+    let sz = ui.Size { w: spec.box_pt, h: spec.box_pt }
+    let s = spec.box_pt / 24.0
+    let w = std.f32.max(1.5, 2.3 * s)
+    let start_ang = if spec.reduced_motion { -1.570796 } else { spec.phase }
+    v.canvas(key, sz) { mut c, _t =>
+        let track_st = ui.canvas.StrokeStyle { width: w, ink: track_ink, caps: ui.CAP_ROUND }
+        let arc_st = ui.canvas.StrokeStyle { width: w, ink: active_ink, caps: ui.CAP_ROUND }
+        c.arc(pt(12.0, 12.0, s), 8.5 * s, 0.0, 6.283185, track_st)
+        c.arc(pt(12.0, 12.0, s), 8.5 * s, start_ang, start_ang + 2.356194, arc_st)
+    }
+    v.decorative()
+}

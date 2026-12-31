@@ -1,82 +1,133 @@
 namespace bloot_gui
 
-/// Three-tier semantic palette modeled on `withden/blood-ui` tokens, calibrated so
-/// every active text/surface pair exceeds WCAG AA (>= 6.0:1) in both Dark and Light modes.
+/// Fixed Balena-Etcher-style instrument frame dimensions (logical points).
+pub const WIN_W: f32 = 860.0
+pub const WIN_H: f32 = 520.0
+
+/// Concentric corner radii (Switchblade geometry rule: inner = outer - inset).
+pub const RADIUS_MODAL: f32 = 18.0
+pub const RADIUS_CARD: f32 = 16.0
+pub const RADIUS_CTRL: f32 = 10.0
+pub const RADIUS_PILL: f32 = 7.0
+
+/// Custom font face slots (16+) registered with IBM Plex Mono and IBM Plex Sans.
+pub const FACE_MONO_REG: u8 = 16u8
+pub const FACE_MONO_MED: u8 = 17u8
+pub const FACE_MONO_SEMI: u8 = 18u8
+pub const FACE_MONO_BOLD: u8 = 19u8
+pub const FACE_SANS_REG: u8 = 20u8
+pub const FACE_SANS_MED: u8 = 21u8
+pub const FACE_SANS_SEMI: u8 = 22u8
+
+/// Stratified obsidian-dark and alabaster-light semantic palette calibrated so every active
+/// text/surface pair exceeds WCAG AA (>= 4.5:1 text, >= 3.0:1 controls) in both themes.
 pub struct BlootPalette {
+    pub is_dark: bool
     pub bg: ui.Color
-    pub rail_bg: ui.Color
+    pub header_bg: ui.Color
+    pub dock_bg: ui.Color
     pub surface: ui.Color
     pub surface_alt: ui.Color
+    pub recessed: ui.Color
     pub text: ui.Color
     pub text_muted: ui.Color
+    pub text_faint: ui.Color
     pub border: ui.Color
     pub border_strong: ui.Color
     pub accent: ui.Color
+    pub accent_hover: ui.Color
+    pub accent_pressed: ui.Color
     pub accent_fg: ui.Color
-    pub danger: ui.Color
-    pub danger_fg: ui.Color
-    pub danger_soft_bg: ui.Color
-    pub danger_soft_fg: ui.Color
+    pub accent_soft_bg: ui.Color
+    pub accent_soft_fg: ui.Color
+    pub ok: ui.Color
+    pub ok_fg: ui.Color
     pub ok_soft_bg: ui.Color
     pub ok_soft_fg: ui.Color
     pub warn_soft_bg: ui.Color
     pub warn_soft_fg: ui.Color
+    pub danger: ui.Color
+    pub danger_fg: ui.Color
+    pub danger_soft_bg: ui.Color
+    pub danger_soft_fg: ui.Color
     pub info_soft_bg: ui.Color
     pub info_soft_fg: ui.Color
     pub scrim: ui.Color
 }
 
+@budget(max_heap_allocs: 0)
 pub fn palette_for(mode: bloot_core.ThemeMode) -> BlootPalette {
     match mode {
         .Dark => BlootPalette {
-            bg: ui.Color.from_rgb(0x111318u32, 1.0)
-            rail_bg: ui.Color.from_rgb(0x161A23u32, 1.0)
-            surface: ui.Color.from_rgb(0x1C212Du32, 1.0)
-            surface_alt: ui.Color.from_rgb(0x232938u32, 1.0)
-            text: ui.Color.from_rgb(0xF1F5F9u32, 1.0)
-            text_muted: ui.Color.from_rgb(0xB8C4D4u32, 1.0)
-            border: ui.Color.from_rgb(0x3B4559u32, 1.0)
-            border_strong: ui.Color.from_rgb(0x64748Bu32, 1.0)
-            accent: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            is_dark: true
+            bg: ui.Color.from_rgb(0x0D0E11u32, 1.0)
+            header_bg: ui.Color.from_rgb(0x111318u32, 1.0)
+            dock_bg: ui.Color.from_rgb(0x111318u32, 1.0)
+            surface: ui.Color.from_rgb(0x15181Fu32, 1.0)
+            surface_alt: ui.Color.from_rgb(0x1C2029u32, 1.0)
+            recessed: ui.Color.from_rgb(0x0F1116u32, 1.0)
+            text: ui.Color.from_rgb(0xF3F5F8u32, 1.0)
+            text_muted: ui.Color.from_rgb(0xA4AEC0u32, 1.0)
+            text_faint: ui.Color.from_rgb(0x8D97AAu32, 1.0)
+            border: ui.Color.from_rgb(0x282E3Bu32, 1.0)
+            border_strong: ui.Color.from_rgb(0x647087u32, 1.0)
+            accent: ui.Color.from_rgb(0xC81E3Au32, 1.0)
+            accent_hover: ui.Color.from_rgb(0xDD2645u32, 1.0)
+            accent_pressed: ui.Color.from_rgb(0xA61730u32, 1.0)
             accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            accent_soft_bg: ui.Color.from_rgb(0x2D1219u32, 1.0)
+            accent_soft_fg: ui.Color.from_rgb(0xFDA4AFu32, 1.0)
+            ok: ui.Color.from_rgb(0x15803Du32, 1.0)
+            ok_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            ok_soft_bg: ui.Color.from_rgb(0x102A1Cu32, 1.0)
+            ok_soft_fg: ui.Color.from_rgb(0x86EFACu32, 1.0)
+            warn_soft_bg: ui.Color.from_rgb(0x33220Au32, 1.0)
+            warn_soft_fg: ui.Color.from_rgb(0xFCD34Du32, 1.0)
             danger: ui.Color.from_rgb(0xB91C1Cu32, 1.0)
             danger_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
-            danger_soft_bg: ui.Color.from_rgb(0x3B1519u32, 1.0)
+            danger_soft_bg: ui.Color.from_rgb(0x381217u32, 1.0)
             danger_soft_fg: ui.Color.from_rgb(0xFCA5A5u32, 1.0)
-            ok_soft_bg: ui.Color.from_rgb(0x113222u32, 1.0)
-            ok_soft_fg: ui.Color.from_rgb(0x86EFACu32, 1.0)
-            warn_soft_bg: ui.Color.from_rgb(0x3A270Bu32, 1.0)
-            warn_soft_fg: ui.Color.from_rgb(0xFCD34Du32, 1.0)
-            info_soft_bg: ui.Color.from_rgb(0x13284Au32, 1.0)
+            info_soft_bg: ui.Color.from_rgb(0x142642u32, 1.0)
             info_soft_fg: ui.Color.from_rgb(0x93C5FDu32, 1.0)
-            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.58)
+            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.64)
         }
         .Light => BlootPalette {
-            bg: ui.Color.from_rgb(0xF4F6F9u32, 1.0)
-            rail_bg: ui.Color.from_rgb(0xE8EDF4u32, 1.0)
+            is_dark: false
+            bg: ui.Color.from_rgb(0xF2F4F8u32, 1.0)
+            header_bg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            dock_bg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
             surface: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
-            surface_alt: ui.Color.from_rgb(0xF1F5F9u32, 1.0)
-            text: ui.Color.from_rgb(0x0F172Au32, 1.0)
-            text_muted: ui.Color.from_rgb(0x475569u32, 1.0)
-            border: ui.Color.from_rgb(0xCBD5E1u32, 1.0)
-            border_strong: ui.Color.from_rgb(0x64748Bu32, 1.0)
-            accent: ui.Color.from_rgb(0x1D4ED8u32, 1.0)
+            surface_alt: ui.Color.from_rgb(0xEBEEF4u32, 1.0)
+            recessed: ui.Color.from_rgb(0xF6F8FBu32, 1.0)
+            text: ui.Color.from_rgb(0x111318u32, 1.0)
+            text_muted: ui.Color.from_rgb(0x4B5565u32, 1.0)
+            text_faint: ui.Color.from_rgb(0x556072u32, 1.0)
+            border: ui.Color.from_rgb(0xD8DEE8u32, 1.0)
+            border_strong: ui.Color.from_rgb(0x646E82u32, 1.0)
+            accent: ui.Color.from_rgb(0xBE123Cu32, 1.0)
+            accent_hover: ui.Color.from_rgb(0x9F1239u32, 1.0)
+            accent_pressed: ui.Color.from_rgb(0x881337u32, 1.0)
             accent_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
-            danger: ui.Color.from_rgb(0xB91C1Cu32, 1.0)
-            danger_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
-            danger_soft_bg: ui.Color.from_rgb(0xFEE2E2u32, 1.0)
-            danger_soft_fg: ui.Color.from_rgb(0x991B1Bu32, 1.0)
+            accent_soft_bg: ui.Color.from_rgb(0xFFE4E8u32, 1.0)
+            accent_soft_fg: ui.Color.from_rgb(0x9F1239u32, 1.0)
+            ok: ui.Color.from_rgb(0x15803Du32, 1.0)
+            ok_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
             ok_soft_bg: ui.Color.from_rgb(0xDCFCE7u32, 1.0)
             ok_soft_fg: ui.Color.from_rgb(0x166534u32, 1.0)
             warn_soft_bg: ui.Color.from_rgb(0xFEF3C7u32, 1.0)
             warn_soft_fg: ui.Color.from_rgb(0x92400Eu32, 1.0)
+            danger: ui.Color.from_rgb(0xB91C1Cu32, 1.0)
+            danger_fg: ui.Color.from_rgb(0xFFFFFFu32, 1.0)
+            danger_soft_bg: ui.Color.from_rgb(0xFEE2E2u32, 1.0)
+            danger_soft_fg: ui.Color.from_rgb(0x991B1Bu32, 1.0)
             info_soft_bg: ui.Color.from_rgb(0xDBEAFEu32, 1.0)
             info_soft_fg: ui.Color.from_rgb(0x1E40AFu32, 1.0)
-            scrim: ui.Color.srgb(0u8, 0u8, 0u8, 0.38)
+            scrim: ui.Color.srgb(15u8, 23u8, 42u8, 0.42)
         }
     }
 }
 
+@budget(max_heap_allocs: 0)
 pub fn scale_f32(st: bloot_core.AppState) -> f32 {
     let clamped = if st.text_scale_pct < 100u32 {
         100u32
@@ -88,6 +139,65 @@ pub fn scale_f32(st: bloot_core.AppState) -> f32 {
     clamped.to_f32() / 100.0
 }
 
+@budget(max_heap_allocs: 0)
 pub fn font_pt(base: f32, scale: f32) -> f32 {
     base * scale
+}
+
+@budget(max_heap_allocs: 0)
+pub fn mono_font(pt_size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: pt_size, face: face, explicit_face: true, tabular_digits: true }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn sans_font(pt_size: f32, face: u8) -> ui.Font {
+    ui.Font { size_pt: pt_size, face: face, explicit_face: true }
+}
+
+priv fn font_spec_or_family(dir: str, filename: str, family: str) -> str needs { std.sys.Fs } {
+    if !dir.is_empty() {
+        let p = std.path.join(dir, filename)
+        if std.sys.Fs.exists(p) ?? false {
+            return p
+        }
+    }
+    family.clone()
+}
+
+priv fn detect_font_dir() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("gui/assets/fonts/IBMPlexMono-Regular.ttf") ?? false {
+        return "gui/assets/fonts"
+    }
+    if std.sys.Fs.exists("assets/fonts/IBMPlexMono-Regular.ttf") ?? false {
+        return "assets/fonts"
+    }
+    ""
+}
+
+priv fn plex_font_entries() -> Vec<(u8, u8, str)> needs { std.sys.Fs } {
+    let dir = detect_font_dir()
+    [
+        (FACE_MONO_REG, 0u8, font_spec_or_family(dir, "IBMPlexMono-Regular.ttf", "IBM Plex Mono")),
+        (FACE_MONO_MED, 1u8, font_spec_or_family(dir, "IBMPlexMono-Medium.ttf", "IBM Plex Mono")),
+        (FACE_MONO_SEMI, 2u8, font_spec_or_family(dir, "IBMPlexMono-SemiBold.ttf", "IBM Plex Mono")),
+        (FACE_MONO_BOLD, 3u8, font_spec_or_family(dir, "IBMPlexMono-Bold.ttf", "IBM Plex Mono")),
+        (FACE_SANS_REG, 0u8, font_spec_or_family(dir, "IBMPlexSans-Regular.ttf", "IBM Plex Sans")),
+        (FACE_SANS_MED, 1u8, font_spec_or_family(dir, "IBMPlexSans-Medium.ttf", "IBM Plex Sans")),
+        (FACE_SANS_SEMI, 2u8, font_spec_or_family(dir, "IBMPlexSans-SemiBold.ttf", "IBM Plex Sans")),
+    ]
+}
+
+pub fn register_plex_fonts_runner<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    for (face, weight, spec) in plex_font_entries() {
+        r.font(face, spec, weight)
+    }
+}
+
+pub fn register_plex_fonts_window(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Fs } {
+    for (face, weight, spec) in plex_font_entries() {
+        let _ = sh.font(face, spec, weight)
+    }
+    let _ = sh.font_features(FACE_MONO_REG, "tnum")
+    let _ = sh.font_features(FACE_MONO_MED, "tnum")
+    let _ = sh.font_features(FACE_MONO_SEMI, "tnum")
 }

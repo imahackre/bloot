@@ -4,6 +4,7 @@ namespace bloot_gui
 pub enum BtnVariant {
     Primary
     Secondary
+    Success
     Danger
     Ghost
 }
@@ -11,6 +12,7 @@ pub enum BtnVariant {
 @derive(Eq, Show, Copy)
 pub enum Tone {
     Neutral
+    Accent
     Info
     Ok
     Warn
@@ -22,6 +24,8 @@ pub struct BtnSpec {
     pub variant: BtnVariant = .Secondary
     pub disabled: bool = false
     pub fill: bool = false
+    pub compact: bool = false
+    pub icon: Option<IconKind> = .None
     pub scale: f32 = 1.0
 }
 
@@ -29,23 +33,57 @@ pub struct FieldConfig {
     pub key: str
     pub label: str
     pub value: str
-    pub helper: str
+    pub placeholder: str = ""
+    pub helper: str = ""
     pub helper_tone: Tone = .Neutral
+    pub mono: bool = true
     pub scale: f32 = 1.0
 }
 
-priv fn btn_colors(pal: BlootPalette, variant: BtnVariant) -> (ui.Color, ui.Color, ui.Color, f32) {
+@budget(max_heap_allocs: 0)
+priv fn btn_colors(pal: BlootPalette, variant: BtnVariant) -> (ui.Color, ui.Color, ui.Color, ui.Color, ui.Color, f32) {
     match variant {
-        .Primary => (pal.accent, pal.accent_fg, pal.accent, 0.0)
-        .Secondary => (pal.surface_alt, pal.text, pal.border, 1.0)
-        .Danger => (pal.danger, pal.danger_fg, pal.danger, 0.0)
-        .Ghost => (pal.rail_bg, pal.text, pal.border, 1.0)
+        .Primary => (pal.accent, pal.accent_hover, pal.accent_pressed, pal.accent_fg, pal.accent, 0.0)
+        .Secondary => (
+            pal.surface_alt,
+            ui.Color.over_srgb(pal.surface_alt, pal.text, 0.06),
+            ui.Color.over_srgb(pal.surface_alt, pal.text, 0.12),
+            pal.text,
+            pal.border_strong,
+            1.0,
+        )
+        .Success => (
+            pal.ok,
+            ui.Color.over_srgb(pal.ok, pal.ok_fg, 0.08),
+            ui.Color.over_srgb(pal.ok, pal.ok_fg, 0.16),
+            pal.ok_fg,
+            pal.ok,
+            0.0,
+        )
+        .Danger => (
+            pal.danger,
+            ui.Color.over_srgb(pal.danger, pal.danger_fg, 0.08),
+            ui.Color.over_srgb(pal.danger, pal.danger_fg, 0.16),
+            pal.danger_fg,
+            pal.danger,
+            0.0,
+        )
+        .Ghost => (
+            pal.surface,
+            pal.surface_alt,
+            ui.Color.over_srgb(pal.surface_alt, pal.text, 0.08),
+            pal.text_muted,
+            pal.border_strong,
+            1.0,
+        )
     }
 }
 
-priv fn tone_colors(pal: BlootPalette, tone: Tone) -> (ui.Color, ui.Color) {
+@budget(max_heap_allocs: 0)
+pub fn tone_colors(pal: BlootPalette, tone: Tone) -> (ui.Color, ui.Color) {
     match tone {
         .Neutral => (pal.surface_alt, pal.text_muted)
+        .Accent => (pal.accent_soft_bg, pal.accent_soft_fg)
         .Info => (pal.info_soft_bg, pal.info_soft_fg)
         .Ok => (pal.ok_soft_bg, pal.ok_soft_fg)
         .Warn => (pal.warn_soft_bg, pal.warn_soft_fg)
@@ -53,19 +91,25 @@ priv fn tone_colors(pal: BlootPalette, tone: Tone) -> (ui.Color, ui.Color) {
     }
 }
 
-pub fn bloot_button(
-    mut v: ui.View<bloot_core.AppMsg>,
+/// High-craft squircle action button with optional leading GPU vector icon and optical cap-trim.
+pub fn bloot_button<Msg>(
+    mut v: ui.View<Msg>,
     key: str,
     label: str,
     spec: BtnSpec,
     pal: BlootPalette,
-    move msg: bloot_core.AppMsg,
+    move msg: Msg,
 ) {
-    let (bg, fg, border, border_w) = btn_colors(pal, spec.variant)
+    let (bg, hover_bg, pressed_bg, fg, border, border_w) = btn_colors(pal, spec.variant)
     let w: ui.Sizing = if spec.fill { .Fill } else { .Hug }
-    let fpt = font_pt(13.0, spec.scale)
-    let pad = ui.Insets.xy(12.0, 8.0)
-    let font = ui.Font.aligned(fpt, ui.FACE_MEDIUM, .Center)
+    let fpt = font_pt(if spec.compact { 12.0 } else { 13.0 }, spec.scale)
+    let pad = if spec.compact { ui.Insets.xy(11.0, 7.0) } else { ui.Insets.xy(16.0, 10.0) }
+    let face = if (spec.variant is .Primary) || (spec.variant is .Danger) || (spec.variant is .Success) {
+        FACE_SANS_SEMI
+    } else {
+        FACE_SANS_MED
+    }
+    let font = ui.Font { size_pt: fpt, face: face, explicit_face: true, align: .Center }
 
     if spec.disabled {
         let _ = move msg
@@ -73,216 +117,496 @@ pub fn bloot_button(
             bg: .Some(bg)
             border_w: border_w
             border: .Some(border)
-            radius: 6.0
-            corners: .Rounded
+            radius: RADIUS_CTRL
+            corners: .Squircle
             pad: pad
-            opacity: 0.45
+            opacity: 0.44
         })
-        v.row(key, ui.Box { style: box_st, w: w, h: .Hug, align: .Center, justify: .Center }, |mut v| {
-            v.describe(ui.DISABLED, "")
+        v.row(key, ui.Box { style: box_st, w: w, h: .Hug, gap: 7.0, align: .Center, justify: .Center }) { mut v =>
+            v.describe(ui.DISABLED, label)
+            if spec.icon is .Some(ic) {
+                draw_icon(mut v, "ic", ic, 14.0 * spec.scale, 1.9, fg)
+            }
             let txt_st = v.style(ui.Style {
                 font: font
                 color: .Some(fg)
+                text_trim: .Cap
             })
-            v.text_box("lbl", label, w, .Hug, txt_st)
-        })
+            v.text("lbl", label, txt_st)
+        }
         return
     }
 
-    let hover_bg = ui.Color.over_srgb(bg, fg, 0.08)
-    let pressed_bg = ui.Color.over_srgb(bg, fg, 0.16)
+    if spec.icon is .Some(ic) {
+        let id = v.scope_id().child(key)
+        let row_st = v.style(ui.Style {
+            bg: .Some(bg)
+            hover_bg: .Some(hover_bg)
+            pressed_bg: .Some(pressed_bg)
+            border_w: border_w
+            border: .Some(border)
+            hover_border: .Some(if border_w > 0.0 { pal.text_muted } else { hover_bg })
+            radius: RADIUS_CTRL
+            corners: .Squircle
+            pad: pad
+            focus_for: id
+        })
+        v.row(key, ui.Box { style: row_st, w: w, h: .Hug, gap: 7.0, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0u8, label)
+            draw_icon_hover(mut v, "ic", ic, 14.5 * spec.scale, 1.9, fg, if spec.variant is .Ghost { pal.text } else { fg })
+            let txt_st = v.style(ui.Style {
+                font: font
+                color: .Some(fg)
+                hover_color: .Some(if spec.variant is .Ghost { pal.text } else { fg })
+                inherit_hover: true
+                text_trim: .Cap
+            })
+            v.text("lbl", label, txt_st)
+        }
+        return
+    }
+
     let id = v.scope_id().child(key)
     let st = v.style(ui.Style {
         font: font
+        text_trim: .Cap
         bg: .Some(bg)
         hover_bg: .Some(hover_bg)
         pressed_bg: .Some(pressed_bg)
         color: .Some(fg)
+        hover_color: .Some(if spec.variant is .Ghost { pal.text } else { fg })
         border_w: border_w
         border: .Some(border)
-        radius: 6.0
-        corners: .Rounded
+        hover_border: .Some(if border_w > 0.0 { pal.text_muted } else { hover_bg })
+        radius: RADIUS_CTRL
+        corners: .Squircle
         pad: pad
         focus_for: id
     })
     v.button_box(key, label, w, .Hug, st, move msg)
 }
 
-pub fn bloot_badge(
-    mut v: ui.View<bloot_core.AppMsg>,
+/// Square icon-only squircle button (32x32 pt at 100% scale) with accessible description.
+pub fn bloot_icon_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    accessible_label: str,
+    icon: IconKind,
+    scale: f32,
+    pal: BlootPalette,
+    move msg: Msg,
+) {
+    let side = 32.0 * scale
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        bg: .Some(pal.surface_alt)
+        hover_bg: .Some(ui.Color.over_srgb(pal.surface_alt, pal.text, 0.07))
+        pressed_bg: .Some(ui.Color.over_srgb(pal.surface_alt, pal.text, 0.14))
+        border_w: 1.0
+        border: .Some(pal.border_strong)
+        hover_border: .Some(pal.text_muted)
+        radius: RADIUS_CTRL
+        corners: .Squircle
+        focus_for: id
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, accessible_label)
+        draw_icon_hover(mut v, "ic", icon, 15.0 * scale, 1.9, pal.text_muted, pal.text)
+    }
+}
+
+@derive(Copy)
+pub struct InfoBtnSpec {
+    pub active: bool = false
+    pub scale: f32 = 1.0
+}
+
+/// Compact 28x28 pt `(i)` info button for progressive-disclosure explanations.
+pub fn bloot_info_btn<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    accessible_label: str,
+    spec: InfoBtnSpec,
+    pal: BlootPalette,
+    move msg: Msg,
+) {
+    let side = 28.0 * spec.scale
+    let id = v.scope_id().child(key)
+    let bg: Option<ui.Color> = if spec.active { .Some(pal.info_soft_bg) } else { .None }
+    let bd = if spec.active { pal.info_soft_fg } else { pal.border }
+    let fg = if spec.active { pal.info_soft_fg } else { pal.text_muted }
+    let st = v.style(ui.Style {
+        bg: bg
+        hover_bg: .Some(pal.info_soft_bg)
+        pressed_bg: .Some(ui.Color.over_srgb(pal.info_soft_bg, pal.info_soft_fg, 0.12))
+        border_w: 1.0
+        border: .Some(bd)
+        hover_border: .Some(pal.info_soft_fg)
+        radius: RADIUS_PILL
+        corners: .Squircle
+        focus_for: id
+    })
+    v.row(key, ui.Box { style: st, w: .Fixed { pt: side }, h: .Fixed { pt: side }, align: .Center, justify: .Center }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0u8, accessible_label)
+        draw_icon_hover(mut v, "ic", .Info, 14.0 * spec.scale, 1.9, fg, pal.info_soft_fg)
+    }
+}
+
+/// Tinted squircle callout banner for info, awareness, and destructive warnings.
+pub fn bloot_callout<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    icon: IconKind,
+    text: str,
+    tone: Tone,
+    scale: f32,
+    pal: BlootPalette,
+) {
+    let (bg, fg) = tone_colors(pal, tone)
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        radius: RADIUS_CTRL
+        corners: .Squircle
+        pad: ui.Insets.xy(11.0, 8.0)
+    })
+    v.row(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+        draw_icon(mut v, "ic", icon, 15.0 * scale, 1.95, fg)
+        let txt_st = v.style(ui.Style {
+            font: mono_font(font_pt(11.0, scale), FACE_MONO_REG)
+            color: .Some(fg)
+        })
+        v.text_box("t", text, .Fill, .Hug, txt_st)
+    }
+}
+
+/// Compact mono status chip with optional leading vector icon.
+pub fn bloot_pill<Msg>(
+    mut v: ui.View<Msg>,
     key: str,
     label: str,
     tone: Tone,
+    icon: Option<IconKind>,
     scale: f32,
     pal: BlootPalette,
 ) {
     let (bg, fg) = tone_colors(pal, tone)
     let st = v.style(ui.Style {
         bg: .Some(bg)
-        radius: 5.0
-        corners: .Rounded
+        radius: RADIUS_PILL
+        corners: .Squircle
         pad: ui.Insets.xy(8.0, 4.0)
     })
-    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, align: .Center }, |mut v| {
+    v.row(key, ui.Box { style: st, w: .Hug, h: .Hug, gap: 5.0, align: .Center }) { mut v =>
+        if icon is .Some(ic) {
+            draw_icon(mut v, "ic", ic, 11.5 * scale, 2.0, fg)
+        }
         let txt_st = v.style(ui.Style {
-            font: ui.Font.aligned(font_pt(11.5, scale), ui.FACE_MEDIUM, .Center)
+            font: mono_font(font_pt(11.0, scale), FACE_MONO_MED)
             color: .Some(fg)
+            text_trim: .Cap
         })
         v.text("lbl", label, txt_st)
-    })
+    }
 }
 
-pub fn bloot_alert(
-    mut v: ui.View<bloot_core.AppMsg>,
+/// Concentric 2-option segmented switch (track radius 10pt, pad 3pt, active pill radius 7pt).
+pub fn bloot_seg2<Msg>(
+    mut v: ui.View<Msg>,
     key: str,
-    tag: str,
-    body: str,
-    tone: Tone,
+    left_label: str,
+    right_label: str,
+    left_active: bool,
     scale: f32,
     pal: BlootPalette,
+    move left_msg: Msg,
+    move right_msg: Msg,
 ) {
-    let (bg, fg) = tone_colors(pal, tone)
-    let st = v.style(ui.Style {
-        bg: .Some(bg)
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.recessed)
         border_w: 1.0
-        border: .Some(fg)
-        radius: 6.0
-        corners: .Rounded
-        pad: ui.Insets.xy(12.0, 10.0)
+        border: .Some(pal.border_strong)
+        radius: RADIUS_CTRL
+        corners: .Squircle
+        pad: ui.Insets.all(3.0)
     })
-    v.col(key, ui.Box { style: st, w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-        let head_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_SEMIBOLD)
-            color: .Some(fg)
-        })
-        let body_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_REGULAR)
-            color: .Some(fg)
-        })
-        v.text_box("tag", tag, .Fill, .Hug, head_st)
-        v.text_box("body", body, .Fill, .Hug, body_st)
+    let act_st = v.style(ui.Style {
+        font: ui.Font { size_pt: font_pt(12.0, scale), face: FACE_SANS_SEMI, explicit_face: true, align: .Center }
+        text_trim: .Cap
+        bg: .Some(pal.surface_alt)
+        hover_bg: .Some(pal.surface_alt)
+        color: .Some(pal.text)
+        border_w: 1.0
+        border: .Some(pal.border_strong)
+        radius: RADIUS_PILL
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 5.0)
     })
+    let idle_st = v.style(ui.Style {
+        font: ui.Font { size_pt: font_pt(12.0, scale), face: FACE_SANS_MED, explicit_face: true, align: .Center }
+        text_trim: .Cap
+        bg: .Some(pal.recessed)
+        hover_bg: .Some(ui.Color.over_srgb(pal.recessed, pal.text, 0.05))
+        color: .Some(pal.text_muted)
+        hover_color: .Some(pal.text)
+        radius: RADIUS_PILL
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 5.0)
+    })
+    v.row(key, ui.Box { style: track_st, w: .Hug, h: .Hug, gap: 2.0, align: .Center }) { mut v =>
+        v.button_box("a", left_label, .Hug, .Hug, if left_active { act_st } else { idle_st }, move left_msg)
+        v.button_box("b", right_label, .Hug, .Hug, if !left_active { act_st } else { idle_st }, move right_msg)
+    }
 }
 
-@inline
-pub fn bloot_card(
-    mut v: ui.View<bloot_core.AppMsg>,
-    key: str,
-    title: str,
-    subtitle: str,
-    scale: f32,
-    pal: BlootPalette,
-    body: |mut ui.View<bloot_core.AppMsg>| -> (),
-) {
-    let card_st = v.style(ui.Style {
-        bg: .Some(pal.surface)
-        border_w: 1.0
-        border: .Some(pal.border)
-        radius: 8.0
-        corners: .Rounded
-        pad: ui.Insets.all(16.0)
-    })
-    v.col(key, ui.Box { style: card_st, w: .Fill, h: .Hug, gap: 12.0 }, |mut v| {
-        if !title.is_empty() || !subtitle.is_empty() {
-            v.col("hdr", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-                if !title.is_empty() {
-                    let t_st = v.style(ui.Style {
-                        font: ui.Font.sized(font_pt(16.0, scale), ui.FACE_SEMIBOLD)
-                        color: .Some(pal.text)
-                    })
-                    v.text_box("title", title, .Fill, .Hug, t_st)
-                }
-                if !subtitle.is_empty() {
-                    let s_st = v.style(ui.Style {
-                        font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_REGULAR)
-                        color: .Some(pal.text_muted)
-                    })
-                    v.text_box("sub", subtitle, .Fill, .Hug, s_st)
-                }
-            })
-        }
-        body(mut v)
-    })
-}
-
-pub fn bloot_progress(
-    mut v: ui.View<bloot_core.AppMsg>,
+/// Smooth spring-animated capsule progress/space bar (snaps cleanly under Reduced Motion).
+pub fn bloot_progress<Msg>(
+    mut v: ui.View<Msg>,
     key: str,
     ratio: f32,
     tone: Tone,
+    reduced_motion: bool,
     pal: BlootPalette,
 ) {
-    let clamped = ui.clamp01(ratio)
+    let target = ui.clamp01(ratio)
+    let shown = if reduced_motion {
+        target
+    } else {
+        ui.clamp01(v.spring("sp_$key", target, motion.REFLOW))
+    }
     let fill_col = match tone {
-        .Ok => pal.ok_soft_fg
+        .Ok => pal.ok
         .Warn => pal.warn_soft_fg
         .Danger => pal.danger
+        .Accent => pal.accent
         _ => pal.accent
     }
     let track_st = v.style(ui.Style {
-        bg: .Some(pal.surface_alt)
+        bg: .Some(pal.recessed)
         border_w: 1.0
-        border: .Some(pal.border)
+        border: .Some(pal.border_strong)
         corners: .Capsule
         clip_children: true
     })
-    let rest = 1.0 - clamped
-    let cols: [ui.GridTrack; 2] = if clamped <= 0.0 {
+    let rest = 1.0 - shown
+    let cols: [ui.GridTrack; 2] = if shown <= 0.005 {
         [.Fixed { pt: 0.0 }, .Fr { n: 1.0 }]
-    } else if rest <= 0.0 {
+    } else if rest <= 0.005 {
         [.Fr { n: 1.0 }, .Fixed { pt: 0.0 }]
     } else {
-        [.Fr { n: clamped }, .Fr { n: rest }]
+        [.Fr { n: shown }, .Fr { n: rest }]
     }
-    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 10.0 }, style: track_st }, cols, |mut v| {
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: track_st }, cols) { mut v =>
         let fill_st = v.style(ui.Style {
             bg: .Some(fill_col)
             corners: .Capsule
-            opacity: if clamped > 0.0 { 1.0 } else { 0.0 }
+            opacity: if shown > 0.005 { 1.0 } else { 0.0 }
         })
-        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 10.0 }, style: fill_st }, |mut _v| {})
-        v.spacer("rest", .Fill, .Fixed { pt: 10.0 })
-    })
+        v.col("fill", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: fill_st }) { mut _v => () }
+        v.spacer("rest", .Fill, .Fixed { pt: 7.0 })
+    }
 }
 
-pub fn bloot_text_field(
-    mut v: ui.View<bloot_core.AppMsg>,
+@derive(Copy)
+pub struct BusyBarSpec {
+    pub pct: u32 = 0u32
+    pub indeterminate: bool = false
+    pub phase: f32 = 0.0
+    pub reduced_motion: bool = false
+    pub tone: Tone = .Accent
+}
+
+/// Determinate or smoothly gliding indeterminate capsule progress bar for active background tasks.
+pub fn bloot_busy_bar<Msg>(
+    mut v: ui.View<Msg>,
+    key: str,
+    spec: BusyBarSpec,
+    pal: BlootPalette,
+) {
+    if !spec.indeterminate {
+        let ratio = if spec.pct > 100u32 { 1.0 } else { spec.pct.to_f32() / 100.0 }
+        bloot_progress(mut v, key, ratio, spec.tone, spec.reduced_motion, pal)
+        return
+    }
+    let fill_col = match spec.tone {
+        .Ok => pal.ok
+        .Warn => pal.warn_soft_fg
+        .Danger => pal.danger
+        .Info => pal.info_soft_fg
+        _ => pal.accent
+    }
+    let track_st = v.style(ui.Style {
+        bg: .Some(pal.recessed)
+        border_w: 1.0
+        border: .Some(pal.border_strong)
+        corners: .Capsule
+        clip_children: true
+    })
+    let pulse_w: f32 = 0.28
+    let span: f32 = 1.0 - pulse_w
+    let t = if spec.reduced_motion {
+        0.5
+    } else {
+        0.5 - 0.5 * std.f32.cos(spec.phase * 0.65)
+    }
+    let lead = std.f32.max(0.01, t * span)
+    let tail = std.f32.max(0.01, span - t * span)
+    let cols: [ui.GridTrack; 3] = [.Fr { n: lead }, .Fr { n: pulse_w }, .Fr { n: tail }]
+    v.grid(key, ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: track_st }, cols) { mut v =>
+        v.spacer("l", .Fill, .Fixed { pt: 7.0 })
+        let fill_st = v.style(ui.Style {
+            bg: .Some(fill_col)
+            corners: .Capsule
+        })
+        v.col("pulse", ui.Box { w: .Fill, h: .Fixed { pt: 7.0 }, style: fill_st }) { mut _v => () }
+        v.spacer("r", .Fill, .Fixed { pt: 7.0 })
+    }
+}
+
+/// Recessed IBM Plex text input field.
+pub fn bloot_field<Msg>(
+    mut v: ui.View<Msg>,
     cfg: FieldConfig,
     pal: BlootPalette,
-    send: |move str| -> bloot_core.AppMsg,
+    send: |move str| -> Msg,
 ) {
-    v.col(cfg.key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
-        let lbl_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(12.5, cfg.scale), ui.FACE_MEDIUM)
-            color: .Some(pal.text)
-        })
-        v.text_box("lbl", cfg.label, .Fill, .Hug, lbl_st)
+    v.col(cfg.key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+        if !cfg.label.is_empty() {
+            let lbl_st = v.style(ui.Style {
+                font: sans_font(font_pt(11.5, cfg.scale), FACE_SANS_MED)
+                color: .Some(pal.text_muted)
+            })
+            v.text_box("lbl", cfg.label, .Fill, .Hug, lbl_st)
+        }
         let id = v.scope_id().child("input")
-        let field_h = 38.0 * cfg.scale
+        let field_h = 34.0 * cfg.scale
+        let f_font = if cfg.mono {
+            mono_font(font_pt(12.5, cfg.scale), FACE_MONO_REG)
+        } else {
+            sans_font(font_pt(12.5, cfg.scale), FACE_SANS_REG)
+        }
+        let hint = if cfg.placeholder.is_empty() { cfg.label } else { cfg.placeholder }
         let f_st = v.style(ui.Style {
-            font: ui.Font.sized(font_pt(13.0, cfg.scale), ui.FACE_REGULAR)
-            bg: .Some(pal.surface_alt)
-            color: .Some(pal.text)
+            font: f_font
+            bg: .Some(pal.recessed)
+            color: .Some(if cfg.value.is_empty() { pal.text_muted } else { pal.text })
             border_w: 1.0
             border: .Some(pal.border_strong)
-            radius: 6.0
-            corners: .Rounded
+            hover_border: .Some(pal.text_muted)
+            radius: RADIUS_CTRL
+            corners: .Squircle
             pad: ui.Insets.xy(10.0, 6.0)
             focus_for: id
         })
-        v.field("input", cfg.label, cfg.value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: field_h }, style: f_st }, |move next| send(move next))
+        v.field("input", hint, cfg.value, ui.FieldSpec { w: .Fill, h: .Fixed { pt: field_h }, style: f_st }) { move next =>
+            send(move next)
+        }
         if !cfg.helper.is_empty() {
-            let helper_col = match cfg.helper_tone {
-                .Ok => pal.ok_soft_fg
-                .Warn => pal.warn_soft_fg
-                .Danger => pal.danger_soft_fg
-                _ => pal.text_muted
+            let (_, helper_col) = if cfg.helper_tone is .Neutral {
+                (pal.surface, pal.text_muted)
+            } else {
+                tone_colors(pal, cfg.helper_tone)
             }
             let h_st = v.style(ui.Style {
-                font: ui.Font.sized(font_pt(11.5, cfg.scale), ui.FACE_REGULAR)
+                font: mono_font(font_pt(11.0, cfg.scale), FACE_MONO_REG)
                 color: .Some(helper_col)
             })
             v.text_box("help", cfg.helper, .Fill, .Hug, h_st)
         }
+    }
+}
+
+@derive(Copy)
+pub struct SheetSpec {
+    pub max_w: f32
+    pub max_h: f32
+    pub danger: bool = false
+    pub info_active: bool = false
+    pub reduced_motion: bool = false
+    pub scale: f32 = 1.0
+}
+
+priv fn draw_sheet_header<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    title: str,
+    spec: SheetSpec,
+    pal: BlootPalette,
+    on_info: Option<Msg>,
+    move close_msg: Msg,
+) {
+    v.row("hdr", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .SpaceBetween }) { mut v =>
+        let t_st = v.style(ui.Style {
+            font: sans_font(font_pt(15.0, spec.scale), FACE_SANS_SEMI)
+            color: .Some(if spec.danger { pal.danger_soft_fg } else { pal.text })
+        })
+        v.text("title", title, t_st)
+        v.row("hdr_acts", ui.Box { w: .Hug, h: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            if on_info is .Some(info_msg) {
+                bloot_info_btn(
+                    mut v,
+                    "info",
+                    "Toggle info",
+                    InfoBtnSpec { active: spec.info_active, scale: spec.scale },
+                    pal,
+                    info_msg.clone(),
+                )
+            }
+            bloot_icon_btn(mut v, "close", "Close", .Close, spec.scale, pal, move close_msg)
+        }
+    }
+}
+
+/// Elevated squircle overlay modal sheet with Wallace Gaussian drop shadow and Escape close.
+pub fn bloot_sheet_frame<Msg: std.Clone>(
+    mut v: ui.View<Msg>,
+    key: str,
+    title: str,
+    spec: SheetSpec,
+    pal: BlootPalette,
+    on_info: Option<Msg>,
+    move close_msg: Msg,
+    body: |mut ui.View<Msg>| -> (),
+) {
+    let scrim_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(pal.scrim)
+        pad: ui.Insets.all(16.0)
     })
+    v.stack(key, ui.Box { style: scrim_st, w: .Fill, h: .Fill }) { mut v =>
+        v.col("center", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            let scroll_panel = spec.scale >= 1.5
+            let panel_st = v.style(ui.Style {
+                overlay: true
+                blocks_input: true
+                bg: .Some(pal.surface)
+                border_w: if spec.danger { 1.5 } else { 1.0 }
+                border: .Some(if spec.danger { pal.danger } else { pal.border_strong })
+                radius: RADIUS_MODAL
+                corners: if scroll_panel { .Rounded } else { .Squircle }
+                shadow_blur: 28.0
+                shadow_dy: 10.0
+                shadow_alpha: if pal.is_dark { 0.55 } else { 0.16 }
+                pad: ui.Insets.all(18.0)
+                group_opacity: true
+            })
+            if scroll_panel {
+                v.scroll("panel", ui.Box { style: panel_st, w: .Fill, max_w: spec.max_w, h: .Fill, max_h: spec.max_h, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, close_msg.clone())
+                    draw_sheet_header(mut v, title, spec, pal, on_info, move close_msg)
+                    body(mut v)
+                }
+            } else {
+                v.col("panel", ui.Box { style: panel_st, w: .Fill, max_w: spec.max_w, h: .Hug, max_h: spec.max_h, gap: 12.0 }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, close_msg.clone())
+                    draw_sheet_header(mut v, title, spec, pal, on_info, move close_msg)
+                    body(mut v)
+                }
+            }
+        }
+    }
 }
