@@ -12,7 +12,7 @@ Every workspace check passed with zero warnings:
 
 - `blood check --all-errors`: `ok: check`
 - `blood lint`: `ok: 0 lint findings` across `core`, `cli`, and `gui`
-- `blood test --show-output`: `40/40` tests passing (`30` from Stages 0-2, `3` shared UI state tests in `core`, `4` Layer 1 TUI tests in `cli`, and `3` Layer 1 GUI tests in `gui`)
+- `blood test --show-output`: `41/41` tests passing (`30` from Stages 0-2, `4` shared UI state and browser tests in `core`, `4` Layer 1 TUI tests in `cli`, and `3` Layer 1 GUI tests in `gui`)
 - `blood build bloot.main`: linked cleanly with `ldd` showing only `libc.so.6`, `linux-vdso.so.1`, and `ld-linux-x86-64.so.2` (zero GPU, Wayland, or X11 libraries)
 - `blood build bloot_gui.main`: linked cleanly against `libwayland-client.so.0`, `libxcb.so.1`, `libxkbcommon.so.0`, `libwgpu_native.so`, `libharfbuzz.so.0`, `libfontconfig.so.1`, and `libfreetype.so.6`
 
@@ -22,12 +22,13 @@ Both frontends dispatch `bloot_core.AppMsg` into `bloot_core.reduce_app_msg` and
 
 1. Selecting an ineligible block device (internal NVMe/SATA disk, root/swap parent, partition, read-only, or undersized media) is refused in state before any modal can open.
 2. `can_confirm_erase` returns `true` only when the erase modal is open, the selected device is eligible, and `erase_confirm_input` equals the exact device basename (such as `sdb`).
-3. `can_start_backup` requires at least one selected folder, selected size within `usb_free_bytes`, and matching passphrases of at least 8 characters.
-4. `can_add_iso` requires a verified supported boot profile that fits in remaining USB space.
-5. `can_apply_restore` requires `restore_preview_done == true`, and editing the backup directory, target home path, or passphrase resets `restore_preview_done` back to `false`.
-6. Completing a backup or adding an ISO resets all Step 4 verification flags back to `Pending`.
+3. Step 2 uses a live `$HOME` filesystem browser instead of fixed preset folders. Users start with an empty selection, drill into any directory depth, toggle hidden dotfiles, pick individual files or folders, uncheck specific child files inside an included folder (creating root-anchored `./path` or relative exclusions in `core/config.blood`), add or remove any exclusion rule, edit the source root and backup output path, and inspect the exact paginated list of included and skipped files produced by `bloot_core.scan_home`.
+4. `can_start_backup` requires at least one selected path, scanned total bytes within `usb_free_bytes`, and matching passphrases of at least 8 characters.
+5. `can_add_iso` requires a verified supported boot profile that fits in remaining USB space.
+6. `can_apply_restore` requires `restore_preview_done == true`, and editing the backup directory, target home path, or passphrase resets `restore_preview_done` back to `false`.
+7. Completing a backup or adding an ISO resets all Step 4 verification flags back to `Pending`.
 
-Live user actions run through `bloot_core.execute_live_effect`, which invokes the Stage 1 and Stage 2 operations (`list_host_block_devices`, `scan_home`, `run_usb_init`, `run_backup`, `recover_backup_dir`, `inspect_iso_file`, `run_add_iso`, `run_verify`, `preview_restore`, `run_restore`). Three unit tests in `core/ui_state_tests.blood` verify these transitions, `format_bytes`, and UTF-8 safe `truncate_middle`.
+Live user actions run through `bloot_core.execute_live_effect`, which invokes the Stage 1 and Stage 2 operations (`list_host_block_devices`, `load_browser_entries_fs`, `scan_home`, `run_usb_init`, `run_backup`, `recover_backup_dir`, `inspect_iso_file`, `run_add_iso`, `run_verify`, `preview_restore`, `run_restore`). Four unit tests in `core/ui_state_tests.blood` verify these transitions, real `MemFs` directory browsing and child cherry-pick exclusions, `format_bytes`, and UTF-8 safe `truncate_middle`.
 
 ## Portable terminal interface (`cli/tui_app.blood`, `cli/tui_tests.blood`)
 

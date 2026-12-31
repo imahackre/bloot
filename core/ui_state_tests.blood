@@ -75,6 +75,83 @@ test "ui_state: restore dry-run gate resets on input change and verify invalidat
     assert(!st.verified_done)
 }
 
+test "ui_state: real MemFs browser, cherry-pick child exclusions, partial state, and exact scan preview" {
+    provide { std.sys.MemFs, std.sys.Process.Test, std.sys.Env.Test, NoopModes, SimCrypto } {
+        std.sys.Fs.make_dir_all("/home/user/Projects/app")?
+        std.sys.Fs.make_dir_all("/home/user/Projects/node_modules")?
+        std.sys.Fs.make_dir_all("/home/user/.ssh")?
+        std.sys.write_text("/home/user/Projects/app/main.blood", "fn main() {}")?
+        std.sys.write_text("/home/user/Projects/app/scratch.tmp", "discard me")?
+        std.sys.write_text("/home/user/Projects/node_modules/pkg.js", "ignored")?
+        std.sys.write_text("/home/user/.ssh/id_ed25519", "secret-key")?
+        std.sys.write_text("/home/user/.bashrc", "export PATH")?
+
+        let st = default_app_state("/home/user")
+        // Starts empty: nothing secretly pre-selected.
+        assert(st.include_paths.is_empty())
+
+        // Load real root directory listing.
+        execute_live_effect(mut st, .LoadBrowserDir)
+        assert(st.browser_entries.len() == 3u64)
+        // Dirs sorted before files.
+        assert(st.browser_entries[0u64].name == ".ssh")
+        assert(st.browser_entries[1u64].name == "Projects")
+        assert(st.browser_entries[2u64].name == ".bashrc")
+
+        // Drill into Projects -> Projects/app, select one single file.
+        let eff_open = reduce_app_msg(mut st, .BrowserOpenDir { rel_path: "Projects" })
+        assert(eff_open is .LoadBrowserDir)
+        execute_live_effect(mut st, eff_open)
+        assert(st.browser_entries.len() == 2u64)
+
+        let eff_open2 = reduce_app_msg(mut st, .BrowserOpenDir { rel_path: "Projects/app" })
+        execute_live_effect(mut st, eff_open2)
+        let eff_pick = reduce_app_msg(mut st, .TogglePath { rel_path: "Projects/app/main.blood" })
+        assert(eff_pick is .RunScan)
+        execute_live_effect(mut st, eff_pick)
+
+        // Parent "Projects" is Partial; exact scan has only that 1 file.
+        assert(path_selection_state(st, "Projects") is .Partial)
+        assert(path_selection_state(st, "Projects/app/main.blood") is .Included)
+        assert(st.scan_total_files == 1u64)
+        assert(st.scan_entries.len() == 1u64)
+        assert(st.scan_entries[0u64].rel_path == "Projects/app/main.blood")
+
+        // Navigate up to root and select all of "Projects", then cherry-pick exclude "Projects/app/scratch.tmp".
+        let _ = reduce_app_msg(mut st, .BrowserUp)
+        let _ = reduce_app_msg(mut st, .BrowserUp)
+        assert(st.browser_dir.is_empty())
+        let eff_all = reduce_app_msg(mut st, .TogglePath { rel_path: "Projects" })
+        execute_live_effect(mut st, eff_all)
+        assert(st.scan_total_files == 2u64)
+        assert(st.scan_skipped.len() == 1u64) // node_modules skipped
+
+        // Uncheck single child file inside included Projects folder -> adds exact exclusion!
+        let eff_uncheck = reduce_app_msg(mut st, .TogglePath { rel_path: "Projects/app/scratch.tmp" })
+        execute_live_effect(mut st, eff_uncheck)
+        assert(path_selection_state(st, "Projects/app/scratch.tmp") is .Excluded)
+        assert(st.scan_total_files == 1u64)
+        assert(st.scan_skipped.len() == 2u64)
+
+        // Custom path normalization rejects traversal and outside paths, accepts ~/ and home-prefixed paths.
+        assert(normalize_user_rel_path("/home/user", "../etc/passwd") is .None)
+        assert(normalize_user_rel_path("/home/user", "/etc/passwd") is .None)
+        assert(normalize_user_rel_path("/home/user", "~/.bashrc") == .Some(".bashrc"))
+        assert(normalize_user_rel_path("/home/user", "/home/user/.ssh/id_ed25519") == .Some(".ssh/id_ed25519"))
+
+        // Add custom path and verify scan includes it.
+        let _ = reduce_app_msg(mut st, .SetCustomPathInput { text: "~/.bashrc" })
+        let eff_add = reduce_app_msg(mut st, .AddCustomIncludePath)
+        execute_live_effect(mut st, eff_add)
+        assert(st.scan_total_files == 2u64)
+
+        // User can remove built-in exclusion rule ("node_modules") for full freedom.
+        let eff_rm_exc = reduce_app_msg(mut st, .RemoveExcludePattern { pattern: "node_modules" })
+        execute_live_effect(mut st, eff_rm_exc)
+        assert(st.scan_total_files == 3u64)
+    }
+}
+
 test "ui_state: format_bytes and truncate_middle produce bounded clean strings" {
     assert(format_bytes(512u64) == "512 B")
     assert(format_bytes(4096u64) == "4 KiB")

@@ -205,40 +205,6 @@ pub fn bloot_card(
     })
 }
 
-pub fn bloot_checkbox_row(
-    mut v: ui.View<bloot_core.AppMsg>,
-    key: str,
-    label: str,
-    checked: bool,
-    scale: f32,
-    pal: BlootPalette,
-    move msg: bloot_core.AppMsg,
-) {
-    let prefix = if checked { "[x] " } else { "[ ] " }
-    let full_lbl = "$prefix$label"
-    let bg = if checked { pal.info_soft_bg } else { pal.surface_alt }
-    let fg = if checked { pal.info_soft_fg } else { pal.text }
-    let border = if checked { pal.accent } else { pal.border }
-    let hover_bg = ui.Color.over_srgb(bg, fg, 0.08)
-    let pressed_bg = ui.Color.over_srgb(bg, fg, 0.14)
-    let id = v.scope_id().child(key)
-    let st = v.style(ui.Style {
-        font: ui.Font.aligned(font_pt(13.0, scale), ui.FACE_REGULAR, .Left)
-        bg: .Some(bg)
-        hover_bg: .Some(hover_bg)
-        pressed_bg: .Some(pressed_bg)
-        color: .Some(fg)
-        border_w: 1.0
-        border: .Some(border)
-        radius: 6.0
-        corners: .Rounded
-        pad: ui.Insets.xy(12.0, 8.0)
-        focus_for: id
-    })
-    v.button_box(key, full_lbl, .Fill, .Hug, st, move msg)
-    v.describe_switch(checked)
-}
-
 pub fn bloot_progress(
     mut v: ui.View<bloot_core.AppMsg>,
     key: str,

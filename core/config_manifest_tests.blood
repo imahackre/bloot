@@ -66,12 +66,16 @@ test "config exclusion matching covers segments globs and prefixes" {
     assert !is_excluded("Projects/node_modules_guide.md", pats)
     assert !is_excluded("Pictures/island.png", pats)
 
-    // Custom prefix/tree globs
-    let custom: Vec<str> = ["tmp*", "build/**", "logs/"]
+    // Custom prefix/tree globs and root-anchored exact rules
+    let custom: Vec<str> = ["tmp*", "build/**", "logs/", "./notes.txt", "./topdir"]
     assert is_excluded("Documents/tmp_draft.txt", custom)
     assert is_excluded("build/out/app", custom)
     assert is_excluded("logs/run.log", custom)
     assert !is_excluded("Documents/attempt.txt", custom)
+    assert is_excluded("notes.txt", custom)
+    assert !is_excluded("Documents/notes.txt", custom)
+    assert is_excluded("topdir/file.txt", custom)
+    assert !is_excluded("sub/topdir/file.txt", custom)
 }
 
 test "manifest render parse roundtrip including spaces quotes utf8 and escapes" {

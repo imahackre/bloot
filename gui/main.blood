@@ -8,6 +8,7 @@ pub fn main() -> u8 {
         }
         let state = bloot_core.default_app_state(home)
         bloot_core.execute_live_effect(mut state, .RefreshDevices)
+        bloot_core.execute_live_effect(mut state, .LoadBrowserDir)
         ui.app.run(
             "bloot - Single-USB Linux Migration",
             1040.0,

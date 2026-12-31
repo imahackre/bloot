@@ -209,9 +209,18 @@ test "tui: Layer 1 raw ANSI/OSC/CR/BiDi escape sequences in filenames are neutra
     let app = tui.TestApp.new<bloot_core.AppMsg>(100u16, 32u16)
     let st = tui_state_new(bloot_core.sample_test_state(), true)
 
-    // Inject hostile filenames into Scan preview (Backup step).
+    // Inject hostile filenames into Browser entries AND exact Scan preview (Backup step).
     st.app.step = .Backup
-    st.app.scan_preview_paths = [csi_name.clone(), osc_name.clone(), cr_name.clone(), bidi_name.clone()]
+    st.app.browser_entries = [
+        bloot_core.BrowserEntry { name: csi_name.clone(), rel_path: csi_name.clone(), kind: bloot_core.EntryKind.File, size_bytes: 12u64 },
+        bloot_core.BrowserEntry { name: osc_name.clone(), rel_path: osc_name.clone(), kind: bloot_core.EntryKind.File, size_bytes: 12u64 },
+    ]
+    st.app.scan_entries = [
+        bloot_core.ScanEntry { rel_path: csi_name.clone(), kind: bloot_core.EntryKind.File, mode: 0o644u32, size: 12u64, link_target: "" },
+        bloot_core.ScanEntry { rel_path: osc_name.clone(), kind: bloot_core.EntryKind.File, mode: 0o644u32, size: 12u64, link_target: "" },
+        bloot_core.ScanEntry { rel_path: cr_name.clone(), kind: bloot_core.EntryKind.File, mode: 0o644u32, size: 12u64, link_target: "" },
+        bloot_core.ScanEntry { rel_path: bidi_name.clone(), kind: bloot_core.EntryKind.File, mode: 0o644u32, size: 12u64, link_target: "" },
+    ]
     assert_tui_clean_frame(mut app, mut st, "escape_scan_preview")
     for r in 0u64..app.rt.grid.rows {
         assert !terminal.has_term_hazard(app.row(r))

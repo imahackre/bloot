@@ -190,6 +190,10 @@ priv fn match_pattern(rel_path: str, parts: Vec<str>, base: str, raw_pat: str) -
     if pat.is_empty() {
         return false
     }
+    if pat.starts_with("./") {
+        let exact = pat[2..pat.len()]
+        return rel_path == exact || rel_path.starts_with("$exact/")
+    }
     if pat.ends_with("/**") {
         let prefix = pat[0..pat.len() - 3]
         return rel_path == prefix || rel_path.starts_with("$prefix/")

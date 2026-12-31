@@ -183,8 +183,244 @@ priv fn draw_drive_step(st: bloot_core.AppState, compact: bool, scale: f32, pal:
     })
 }
 
-priv fn draw_backup_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
-    bloot_card(mut v, "backup_card", "Step 2: Select Home Folders & Encrypt", "Choose what to back up, verify available USB space, and set a passphrase.", scale, pal, |mut v| {
+priv fn browser_state_prefix(s: bloot_core.PathSelectState) -> str {
+    match s {
+        .Included => "[x]"
+        .Partial => "[~]"
+        .Excluded => "[EXCL]"
+        .NotSelected => "[ ]"
+    }
+}
+
+priv fn browser_entry_kind_tag(k: bloot_core.EntryKind) -> str {
+    match k {
+        .Dir => "[DIR]"
+        .File => "[FILE]"
+        .Symlink => "[LINK]"
+    }
+}
+
+priv fn draw_selectable_path_btn(
+    mut v: ui.View<bloot_core.AppMsg>,
+    key: str,
+    label: str,
+    state: bloot_core.PathSelectState,
+    scale: f32,
+    pal: BlootPalette,
+    move msg: bloot_core.AppMsg,
+) {
+    let (bg, fg, border) = match state {
+        .Included => (pal.info_soft_bg, pal.info_soft_fg, pal.accent)
+        .Partial => (pal.warn_soft_bg, pal.warn_soft_fg, pal.warn_soft_fg)
+        .Excluded => (pal.danger_soft_bg, pal.danger_soft_fg, pal.danger_soft_fg)
+        .NotSelected => (pal.surface_alt, pal.text, pal.border)
+    }
+    let hover_bg = ui.Color.over_srgb(bg, fg, 0.08)
+    let pressed_bg = ui.Color.over_srgb(bg, fg, 0.14)
+    let id = v.scope_id().child(key)
+    let st = v.style(ui.Style {
+        font: ui.Font.aligned(font_pt(13.0, scale), ui.FACE_REGULAR, .Left)
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        pressed_bg: .Some(pressed_bg)
+        color: .Some(fg)
+        border_w: 1.0
+        border: .Some(border)
+        radius: 6.0
+        corners: .Rounded
+        pad: ui.Insets.xy(12.0, 8.0)
+        focus_for: id
+    })
+    v.button_box(key, label, .Fill, .Hug, st, move msg)
+    v.describe_switch(state is .Included)
+}
+
+priv fn draw_backup_browser_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "browser_card", "Step 2: Browse & Pick Anything to Back Up", "Navigate your real folders, toggle any file or folder individually, or uncheck child items inside a selected folder.", scale, pal, |mut v| {
+        bloot_text_field(mut v, FieldConfig {
+            key: "home_dir_field"
+            label: "Source Root Directory"
+            value: st.home_dir.clone()
+            helper: ""
+            scale: scale
+        }, pal, |move next| .SetHomeDir { text: move next })
+
+        let crumb = if st.browser_dir.is_empty() {
+            "Current folder: ${st.home_dir}"
+        } else {
+            "Current folder: ${st.home_dir}/${st.browser_dir}"
+        }
+        let crumb_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MONO)
+            color: .Some(pal.text_muted)
+        })
+        v.text_box("crumb", crumb, .Fill, .Hug, crumb_st)
+
+        let hid_lbl = if st.browser_show_hidden { "Hidden: Shown" } else { "Hidden: Off" }
+        let at_root = st.browser_dir.is_empty()
+        if compact {
+            v.col("brow_bar", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                bloot_button(mut v, "reload", "Reload Folder", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ReloadHome)
+                bloot_button(mut v, "up", "Up", BtnSpec { variant: .Secondary, disabled: at_root, fill: true, scale: scale }, pal, .BrowserUp)
+                bloot_button(mut v, "hidden", hid_lbl, BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .ToggleShowHidden)
+                bloot_button(mut v, "sel_all", "Select All Here", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .SelectAllInBrowserDir)
+                bloot_button(mut v, "clr_all", "Clear All", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .ClearAllIncludes)
+            })
+        } else {
+            v.row("brow_bar_a", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "reload", "Reload", BtnSpec { variant: .Secondary, scale: scale }, pal, .ReloadHome)
+                bloot_button(mut v, "up", "Up", BtnSpec { variant: .Secondary, disabled: at_root, scale: scale }, pal, .BrowserUp)
+                bloot_button(mut v, "hidden", hid_lbl, BtnSpec { variant: .Secondary, scale: scale }, pal, .ToggleShowHidden)
+                bloot_button(mut v, "sel_all", "Select All Here", BtnSpec { variant: .Secondary, scale: scale }, pal, .SelectAllInBrowserDir)
+                bloot_button(mut v, "clr_all", "Clear All", BtnSpec { variant: .Ghost, scale: scale }, pal, .ClearAllIncludes)
+            })
+        }
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "brow_filter_field"
+            label: "Filter Current Folder"
+            value: st.browser_filter.clone()
+            helper: ""
+            scale: scale
+        }, pal, |move next| .SetBrowserFilter { text: move next })
+
+        let visible = bloot_core.filtered_browser_entries(st)
+        let pages = bloot_core.total_pages(visible.len(), bloot_core.BROWSER_PAGE_SIZE)
+        let page = if st.browser_page >= pages { pages - 1u64 } else { st.browser_page }
+        let start = page * bloot_core.BROWSER_PAGE_SIZE
+        let end = if start + bloot_core.BROWSER_PAGE_SIZE < visible.len() { start + bloot_core.BROWSER_PAGE_SIZE } else { visible.len() }
+
+        if visible.is_empty() {
+            bloot_alert(mut v, "brow_empty", "[EMPTY FOLDER]", "No matching files or folders here. Click Reload or Up, or add a custom path below.", .Info, scale, pal)
+        } else {
+            for i in start..end {
+                let entry = visible[i]
+                let sel_state = bloot_core.path_selection_state(st, entry.rel_path)
+                let pref = browser_state_prefix(sel_state)
+                let ktag = browser_entry_kind_tag(entry.kind)
+                let shown_name = bloot_core.truncate_middle(entry.name, 42u64)
+                let row_lbl = if entry.kind is .File {
+                    "$pref $ktag $shown_name (${bloot_core.format_bytes(entry.size_bytes)})"
+                } else {
+                    "$pref $ktag $shown_name"
+                }
+                let row_key = "brow_${i}"
+                if entry.kind is .Dir {
+                    if compact {
+                        v.col(row_key, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                            draw_selectable_path_btn(mut v, "tog", row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
+                            bloot_button(mut v, "open", "Open", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .BrowserOpenDir { rel_path: entry.rel_path.clone() })
+                        })
+                    } else {
+                        v.row(row_key, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                            draw_selectable_path_btn(mut v, "tog", row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
+                            bloot_button(mut v, "open", "Open", BtnSpec { variant: .Secondary, scale: scale }, pal, .BrowserOpenDir { rel_path: entry.rel_path.clone() })
+                        })
+                    }
+                } else {
+                    draw_selectable_path_btn(mut v, row_key, row_lbl, sel_state, scale, pal, .TogglePath { rel_path: entry.rel_path.clone() })
+                }
+            }
+        }
+
+        if pages > 1u64 {
+            let pg_lbl = "Page ${page + 1u64} of $pages (${visible.len()} items)"
+            let pg_st = v.style(ui.Style {
+                font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
+                color: .Some(pal.text_muted)
+            })
+            if compact {
+                v.col("brow_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                    v.text_box("lbl", pg_lbl, .Fill, .Hug, pg_st)
+                    bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .BrowserPrevPage)
+                    bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .BrowserNextPage)
+                })
+            } else {
+                v.row("brow_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .BrowserPrevPage)
+                    v.text_box("lbl", pg_lbl, .Fill, .Hug, pg_st)
+                    bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .BrowserNextPage)
+                })
+            }
+        }
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "custom_path_field"
+            label: "Add Any File or Folder Path"
+            value: st.custom_path_input.clone()
+            helper: "Relative to source root (for example .config/nvim or ~/Documents/keys.txt)"
+            scale: scale
+        }, pal, |move next| .SetCustomPathInput { text: move next })
+        bloot_button(mut v, "add_custom", "Add Path", BtnSpec { variant: .Secondary, fill: compact, scale: scale }, pal, .AddCustomIncludePath)
+    })
+}
+
+priv fn draw_backup_rules_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "rules_card", "Selected Paths & Exclusion Rules", "Every selected root and every active exclusion rule is editable here.", scale, pal, |mut v| {
+        let sec_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(13.0, scale), ui.FACE_SEMIBOLD)
+            color: .Some(pal.text)
+        })
+        let item_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MONO)
+            color: .Some(pal.text)
+        })
+
+        v.text_box("inc_hdr", "Included Paths (${st.include_paths.len()})", .Fill, .Hug, sec_st)
+        if st.include_paths.is_empty() {
+            bloot_alert(mut v, "no_inc", "[NOTHING SELECTED]", "Select any files or folders in the browser above to build your exact backup list.", .Warn, scale, pal)
+        } else {
+            let lim = if st.include_paths.len() < 12u64 { st.include_paths.len() } else { 12u64 }
+            for i in 0u64..lim {
+                let p = st.include_paths[i]
+                let shown = bloot_core.truncate_middle(p, 48u64)
+                let rk = "inc_${i}"
+                if compact {
+                    v.col(rk, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text_box("p", shown, .Fill, .Hug, item_st)
+                        bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .RemoveIncludePath { rel_path: p.clone() })
+                    })
+                } else {
+                    v.row(rk, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        v.text_box("p", shown, .Fill, .Hug, item_st)
+                        bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, scale: scale }, pal, .RemoveIncludePath { rel_path: p.clone() })
+                    })
+                }
+            }
+        }
+
+        v.text_box("exc_hdr", "Exclusion Rules (${st.exclude_patterns.len()})", .Fill, .Hug, sec_st)
+        let exc_lim = if st.exclude_patterns.len() < 16u64 { st.exclude_patterns.len() } else { 16u64 }
+        for i in 0u64..exc_lim {
+            let pat = st.exclude_patterns[i]
+            let shown = bloot_core.truncate_middle(pat, 48u64)
+            let ek = "exc_${i}"
+            if compact {
+                v.col(ek, ui.Box { w: .Fill, h: .Hug, gap: 4.0 }, |mut v| {
+                    v.text_box("p", shown, .Fill, .Hug, item_st)
+                    bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, fill: true, scale: scale }, pal, .RemoveExcludePattern { pattern: pat.clone() })
+                })
+            } else {
+                v.row(ek, ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                    v.text_box("p", shown, .Fill, .Hug, item_st)
+                    bloot_button(mut v, "rm", "Remove", BtnSpec { variant: .Ghost, scale: scale }, pal, .RemoveExcludePattern { pattern: pat.clone() })
+                })
+            }
+        }
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "exc_input_field"
+            label: "Add Exclusion Rule"
+            value: st.exclude_input.clone()
+            helper: "Examples: *.log, target, Projects/build, or ./single-file.txt"
+            scale: scale
+        }, pal, |move next| .SetExcludeInput { text: move next })
+        bloot_button(mut v, "add_exc", "Add Exclusion", BtnSpec { variant: .Secondary, fill: compact, scale: scale }, pal, .AddExcludePattern)
+    })
+}
+
+priv fn draw_backup_preview_card(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    bloot_card(mut v, "preview_card", "Exact Files Included in Backup", "Live scan of your exact selection. Every file listed here matches what bloot archives.", scale, pal, |mut v| {
         let sel_bytes = bloot_core.selected_backup_bytes(st)
         let fits = bloot_core.backup_fits_usb(st)
         let ratio = bloot_core.backup_space_ratio(st)
@@ -193,14 +429,124 @@ priv fn draw_backup_step(st: bloot_core.AppState, compact: bool, scale: f32, pal
             font: ui.Font.sized(font_pt(12.5, scale), ui.FACE_MEDIUM)
             color: .Some(pal.text)
         })
-        v.text_box("space_lbl", "Selected: ${bloot_core.format_bytes(sel_bytes)} / Free on USB: ${bloot_core.format_bytes(st.usb_free_bytes)}", .Fill, .Hug, sp_st)
+        let meta_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_REGULAR)
+            color: .Some(pal.text_muted)
+        })
+        v.text_box("space_lbl", "Exact total: ${bloot_core.format_bytes(sel_bytes)} / Free on USB: ${bloot_core.format_bytes(st.usb_free_bytes)}", .Fill, .Hug, sp_st)
+        v.text_box("counts_lbl", "Files: ${st.scan_total_files}  Dirs: ${st.scan_total_dirs}  Symlinks: ${st.scan_total_symlinks}  Skipped: ${st.scan_skipped.len()}", .Fill, .Hug, meta_st)
         bloot_progress(mut v, "space_bar", ratio, gauge_tone, pal)
 
-        for i in 0u64..st.folders.len() {
-            let f = st.folders[i]
-            let row_lbl = "${f.label} (${bloot_core.format_bytes(f.size_bytes)})"
-            bloot_checkbox_row(mut v, "fld_${i}", row_lbl, f.enabled, scale, pal, .ToggleFolder { key: f.key.clone() })
+        let inc_active = st.preview_tab is .Included
+        if compact {
+            v.col("prev_tabs", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                bloot_button(mut v, "tab_inc", "Included (${st.scan_entries.len()})", BtnSpec { variant: if inc_active { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetPreviewTab { tab: .Included })
+                bloot_button(mut v, "tab_skip", "Skipped (${st.scan_skipped.len()})", BtnSpec { variant: if !inc_active { .Primary } else { .Secondary }, fill: true, scale: scale }, pal, .SetPreviewTab { tab: .Skipped })
+                bloot_button(mut v, "rescan", "Rescan Now", BtnSpec { variant: .Secondary, fill: true, scale: scale }, pal, .RefreshScan)
+            })
+        } else {
+            v.row("prev_tabs", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                bloot_button(mut v, "tab_inc", "Included (${st.scan_entries.len()})", BtnSpec { variant: if inc_active { .Primary } else { .Secondary }, scale: scale }, pal, .SetPreviewTab { tab: .Included })
+                bloot_button(mut v, "tab_skip", "Skipped (${st.scan_skipped.len()})", BtnSpec { variant: if !inc_active { .Primary } else { .Secondary }, scale: scale }, pal, .SetPreviewTab { tab: .Skipped })
+                bloot_button(mut v, "rescan", "Rescan Now", BtnSpec { variant: .Secondary, scale: scale }, pal, .RefreshScan)
+            })
         }
+
+        bloot_text_field(mut v, FieldConfig {
+            key: "prev_filter_field"
+            label: "Search Exact File List"
+            value: st.preview_filter.clone()
+            helper: ""
+            scale: scale
+        }, pal, |move next| .SetPreviewFilter { text: move next })
+
+        let mono_st = v.style(ui.Style {
+            font: ui.Font.sized(font_pt(12.0, scale), ui.FACE_MONO)
+            color: .Some(pal.text)
+        })
+        if inc_active {
+            let items = bloot_core.filtered_scan_entries(st)
+            let pages = bloot_core.total_pages(items.len(), bloot_core.PREVIEW_PAGE_SIZE)
+            let page = if st.preview_page >= pages { pages - 1u64 } else { st.preview_page }
+            let start = page * bloot_core.PREVIEW_PAGE_SIZE
+            let end = if start + bloot_core.PREVIEW_PAGE_SIZE < items.len() { start + bloot_core.PREVIEW_PAGE_SIZE } else { items.len() }
+            if items.is_empty() {
+                v.text_box("prev_empty", "No included entries match the current selection/filter.", .Fill, .Hug, meta_st)
+            } else {
+                for i in start..end {
+                    let it = items[i]
+                    let kt = browser_entry_kind_tag(it.kind)
+                    let line = if it.kind is .File {
+                        "$kt ${it.rel_path} (${bloot_core.format_bytes(it.size)})"
+                    } else {
+                        "$kt ${it.rel_path}"
+                    }
+                    v.text_box("sc_${i}", line, .Fill, .Hug, mono_st)
+                }
+            }
+            if pages > 1u64 {
+                let pg_lbl = "Page ${page + 1u64} of $pages (${items.len()} entries)"
+                if compact {
+                    v.col("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
+                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .PreviewPrevPage)
+                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .PreviewNextPage)
+                    })
+                } else {
+                    v.row("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .PreviewPrevPage)
+                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
+                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .PreviewNextPage)
+                    })
+                }
+            }
+        } else {
+            let items = bloot_core.filtered_scan_skipped(st)
+            let pages = bloot_core.total_pages(items.len(), bloot_core.PREVIEW_PAGE_SIZE)
+            let page = if st.preview_page >= pages { pages - 1u64 } else { st.preview_page }
+            let start = page * bloot_core.PREVIEW_PAGE_SIZE
+            let end = if start + bloot_core.PREVIEW_PAGE_SIZE < items.len() { start + bloot_core.PREVIEW_PAGE_SIZE } else { items.len() }
+            if items.is_empty() {
+                v.text_box("skip_empty", "No skipped files.", .Fill, .Hug, meta_st)
+            } else {
+                for i in start..end {
+                    let it = items[i]
+                    v.text_box("sk_${i}", "[SKIP: ${it.reason}] ${it.rel_path}", .Fill, .Hug, mono_st)
+                }
+            }
+            if pages > 1u64 {
+                let pg_lbl = "Page ${page + 1u64} of $pages (${items.len()} skipped)"
+                if compact {
+                    v.col("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }, |mut v| {
+                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
+                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, fill: true, scale: scale }, pal, .PreviewPrevPage)
+                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, fill: true, scale: scale }, pal, .PreviewNextPage)
+                    })
+                } else {
+                    v.row("prev_pager", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }, |mut v| {
+                        bloot_button(mut v, "prev", "Prev", BtnSpec { variant: .Secondary, disabled: page == 0u64, scale: scale }, pal, .PreviewPrevPage)
+                        v.text_box("lbl", pg_lbl, .Fill, .Hug, meta_st)
+                        bloot_button(mut v, "next", "Next", BtnSpec { variant: .Secondary, disabled: page + 1u64 >= pages, scale: scale }, pal, .PreviewNextPage)
+                    })
+                }
+            }
+        }
+    })
+}
+
+priv fn draw_backup_step(st: bloot_core.AppState, compact: bool, scale: f32, pal: BlootPalette, mut v: ui.View<bloot_core.AppMsg>) {
+    draw_backup_browser_card(st, compact, scale, pal, mut v)
+    draw_backup_rules_card(st, compact, scale, pal, mut v)
+    draw_backup_preview_card(st, compact, scale, pal, mut v)
+
+    bloot_card(mut v, "backup_card", "Encrypt & Write Backup", "Set destination directory and passphrase, then write the encrypted archive atomically.", scale, pal, |mut v| {
+        bloot_text_field(mut v, FieldConfig {
+            key: "out_dir_field"
+            label: "Backup Output Directory"
+            value: st.backup_out_dir.clone()
+            helper: "Default USB path: /media/BLOOT_DATA/bloot (or any local folder such as /tmp/bloot-test)"
+            scale: scale
+        }, pal, |move next| .SetBackupOutDir { text: move next })
 
         let (pass_ok, pass_msg) = bloot_core.passphrase_validation(st)
         bloot_text_field(mut v, FieldConfig {
@@ -468,7 +814,7 @@ priv fn draw_main_content(st: bloot_core.AppState, compact: bool, scale: f32, pa
         pad: ui.Insets.all(if compact { 12.0 } else { 20.0 })
     })
     v.scroll("main_scroll", ui.Box { style: scroll_st, w: .Fill, h: .Fill, align: .Center }, |mut v| {
-        v.col("pane", ui.Box { w: .Fill, max_w: 680.0, h: .Hug, gap: 12.0 }, |mut v| {
+        v.col("pane", ui.Box { w: .Fill, max_w: 760.0, h: .Hug, gap: 12.0 }, |mut v| {
             if !st.error_msg.is_empty() {
                 bloot_alert(mut v, "err_banner", "[ERROR]", st.error_msg, .Danger, scale, pal)
             } else if !st.notice.is_empty() {

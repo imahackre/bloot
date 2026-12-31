@@ -60,7 +60,7 @@ priv fn current_field_text(st: TuiState) -> str {
         .EraseConfirm => st.app.erase_confirm_input.clone()
         .BackupPass => st.app.passphrase.clone()
         .BackupConfirm => st.app.passphrase_confirm.clone()
-        .CustomFolder => st.app.custom_folder_input.clone()
+        .CustomFolder => st.app.custom_path_input.clone()
         .IsoPath => st.app.iso_path.clone()
         .IsoSha => st.app.iso_expected_sha256.clone()
         .RestorePath => st.app.restore_backup_path.clone()
@@ -76,7 +76,7 @@ priv fn apply_field_text(mut st: TuiState, next_text: str) {
         .EraseConfirm => .Some(.SetEraseConfirmInput { text: owned })
         .BackupPass => .Some(.SetPassphrase { text: owned })
         .BackupConfirm => .Some(.SetPassphraseConfirm { text: owned })
-        .CustomFolder => .Some(.SetCustomFolderInput { text: owned })
+        .CustomFolder => .Some(.SetCustomPathInput { text: owned })
         .IsoPath => .Some(.SetIsoPath { text: owned })
         .IsoSha => .Some(.SetIsoSha256 { text: owned })
         .RestorePath => .Some(.SetRestoreBackupPath { text: owned })
@@ -222,29 +222,74 @@ priv fn draw_drive_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
     }
 }
 
+priv fn tui_path_mark(s: bloot_core.PathSelectState) -> str {
+    match s {
+        .Included => "[x]"
+        .Partial => "[~]"
+        .Excluded => "[EXCL]"
+        .NotSelected => "[ ]"
+    }
+}
+
+priv fn tui_kind_tag(k: bloot_core.EntryKind) -> str {
+    match k {
+        .Dir => "DIR"
+        .File => "FILE"
+        .Symlink => "LINK"
+    }
+}
+
 priv fn draw_backup_step(st: TuiState, mut v: tui.View<bloot_core.AppMsg>) {
     let th = v.theme()
-    v.text("Step 2: Select Home Folders & Encrypt", foreground: th.title.foreground, bold: true)
+    v.text("Step 2: Browse & Pick Anything to Back Up", foreground: th.title.foreground, bold: true)
+    let crumb = if st.app.browser_dir.is_empty() {
+        st.app.home_dir.clone()
+    } else {
+        "${st.app.home_dir}/${st.app.browser_dir}"
+    }
+    v.text_untrusted("Folder: ${bloot_core.truncate_middle(crumb, 54u64)}", foreground: th.quiet.foreground)
+    v.row_keyed("brow_nav", width: .Fill, height: .Hug, gap: 1u8) { v =>
+        v.button("btn_up", "Up", .BrowserUp, disabled: st.app.browser_dir.is_empty())
+        v.button("btn_hid", if st.app.browser_show_hidden { "Hid:On" } else { "Hid:Off" }, .ToggleShowHidden)
+        v.button("btn_all", "All", .SelectAllInBrowserDir)
+        v.button("btn_clr", "Clear", .ClearAllIncludes)
+    }
+
+    let visible = bloot_core.filtered_browser_entries(st.app)
+    let brow_lim = if visible.len() < 6u64 { visible.len() } else { 6u64 }
+    for i in 0u64..brow_lim {
+        let e = visible[i]
+        let mark = tui_path_mark(bloot_core.path_selection_state(st.app, e.rel_path))
+        let kt = tui_kind_tag(e.kind)
+        let lbl = if e.kind is .File {
+            safe_btn_label("$mark [$kt] ${e.name} (${bloot_core.format_bytes(e.size_bytes)})")
+        } else {
+            safe_btn_label("$mark [$kt] ${e.name}")
+        }
+        if e.kind is .Dir {
+            v.row_keyed("brow_${i}", width: .Fill, height: .Hug, gap: 1u8) { v =>
+                v.button("tog", lbl, .TogglePath { rel_path: e.rel_path.clone() }, width: .Fill)
+                v.button("open", "Open", .BrowserOpenDir { rel_path: e.rel_path.clone() })
+            }
+        } else {
+            v.button("brow_${i}", lbl, .TogglePath { rel_path: e.rel_path.clone() }, width: .Fill)
+        }
+    }
+
     let sel_bytes = bloot_core.selected_backup_bytes(st.app)
     let fits = bloot_core.backup_fits_usb(st.app)
-    let space_line = "Selected: ${bloot_core.format_bytes(sel_bytes)} / USB Free: ${bloot_core.format_bytes(st.app.usb_free_bytes)}"
+    let space_line = "Exact: ${st.app.scan_total_files} files (${bloot_core.format_bytes(sel_bytes)}) / USB Free: ${bloot_core.format_bytes(st.app.usb_free_bytes)}"
     v.text(space_line, foreground: if fits { th.ok.foreground } else { th.danger.foreground })
     let pm = (bloot_core.backup_space_ratio(st.app) * 1000.0).to_u16()
     v.progress(width: .Fill, permille: pm, foreground: if fits { th.accent.foreground } else { th.danger.foreground })
 
-    for i in 0u64..st.app.folders.len() {
-        let f = st.app.folders[i]
-        let mark = if f.enabled { "[x]" } else { "[ ]" }
-        let lbl = safe_btn_label("$mark ${f.label} (${bloot_core.format_bytes(f.size_bytes)})")
-        v.button("folder_${i}", lbl, .ToggleFolder { key: f.key.clone() }, width: .Fill)
-    }
-
-    if !st.app.scan_preview_paths.is_empty() {
-        v.text("Scan preview (sanitized):", foreground: th.quiet.foreground)
-        let lim = if st.app.scan_preview_paths.len() < 4u64 { st.app.scan_preview_paths.len() } else { 4u64 }
+    if !st.app.scan_entries.is_empty() {
+        v.text("Exact included files (${st.app.scan_entries.len()} total, ${st.app.scan_skipped.len()} skipped):", foreground: th.quiet.foreground)
+        let lim = if st.app.scan_entries.len() < 4u64 { st.app.scan_entries.len() } else { 4u64 }
         for i in 0u64..lim {
-            let p = bloot_core.truncate_middle(st.app.scan_preview_paths[i], 58u64)
-            v.text_untrusted("  - $p", foreground: th.text.foreground)
+            let it = st.app.scan_entries[i]
+            let p = bloot_core.truncate_middle(it.rel_path, 52u64)
+            v.text_untrusted("  [${tui_kind_tag(it.kind)}] $p", foreground: th.text.foreground)
         }
     }
 
@@ -515,6 +560,7 @@ pub fn run_live_tui(home_dir: str, backup_dir: str, start_restore: bool) -> i32 
         app.mode = .Restore
     }
     bloot_core.execute_live_effect(mut app, .RefreshDevices)
+    bloot_core.execute_live_effect(mut app, .LoadBrowserDir)
     let st = tui_state_new(move app, false)
     let caps = terminal.caps_for_env("xterm-256color", "truecolor", .None, .None, false)
     let cfg = tui.RunConfig { title: "bloot TUI" }

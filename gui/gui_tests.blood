@@ -220,7 +220,7 @@ test "gui: Layer 1 synthetic clicks and keys enforce Erase modal safety lock and
 }
 
 test "gui: Layer 1 keyboard-only Prepare and Restore flows enforce Dry-Run Preview gate" {
-    let w = ui.Scene.open<bloot_core.AppMsg>(2048u64, 1024.0, 700.0)
+    let w = ui.Scene.open<bloot_core.AppMsg>(2048u64, 1024.0, 2400.0)
     let st = bloot_core.sample_test_state()
     step_scene(mut w, st)
 
@@ -233,10 +233,32 @@ test "gui: Layer 1 keyboard-only Prepare and Restore flows enforce Dry-Run Previ
     assert st.step is .Backup
 
     let bkp_card = pane.child("backup_card")
-    // Toggle App Configs checkbox via Activate.
-    w.input_with(mut st, ui.Input.Activate { id: bkp_card.child("fld_4") }, draw_gui, on_gui_msg_sim)
+    let brow_card = pane.child("browser_card")
+    let rules_card = pane.child("rules_card")
+    let prev_card = pane.child("preview_card")
+
+    // Browse into Projects subfolder via keyboard Activate, then pick Projects/notes.txt individually!
+    w.input_with(mut st, ui.Input.Activate { id: brow_card.child("brow_1").child("open") }, draw_gui, on_gui_msg_sim)
     step_scene(mut w, st)
-    assert st.folders[4u64].enabled
+    assert st.browser_dir == "Projects"
+    w.input_with(mut st, ui.Input.Activate { id: brow_card.child("brow_1") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert bloot_core.path_selection_state(st, "Projects/notes.txt") is .Included
+
+    // Add a custom exclusion rule via keyboard Focus + Commit + Activate.
+    w.input_with(mut st, ui.Input.Focus { id: rules_card.child("exc_input_field").child("input") }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Commit { text: "*.log" }, draw_gui, on_gui_msg_sim)
+    w.input_with(mut st, ui.Input.Activate { id: rules_card.child("add_exc") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert bloot_core.is_excluded("Projects/debug.log", st.exclude_patterns)
+
+    // Switch exact preview to Skipped tab and back to Included tab via keyboard.
+    w.input_with(mut st, ui.Input.Activate { id: prev_card.child("prev_tabs").child("tab_skip") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.preview_tab is .Skipped
+    w.input_with(mut st, ui.Input.Activate { id: prev_card.child("prev_tabs").child("tab_inc") }, draw_gui, on_gui_msg_sim)
+    step_scene(mut w, st)
+    assert st.preview_tab is .Included
 
     // Enter matching passphrases via Focus + Commit.
     w.input_with(mut st, ui.Input.Focus { id: bkp_card.child("pass_field").child("input") }, draw_gui, on_gui_msg_sim)

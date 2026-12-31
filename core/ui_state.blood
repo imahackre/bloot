@@ -27,14 +27,26 @@ pub enum VerifyCheckState {
     Failed
 }
 
+@derive(Eq, Show, Copy)
+pub enum PathSelectState {
+    NotSelected
+    Included
+    Partial
+    Excluded
+}
+
+@derive(Eq, Show, Copy)
+pub enum PreviewTab {
+    Included
+    Skipped
+}
+
 @derive(Eq, Show)
-pub struct BackupFolderItem {
-    pub key: str
-    pub label: str
+pub struct BrowserEntry {
+    pub name: str
     pub rel_path: str
-    pub enabled: bool
+    pub kind: EntryKind
     pub size_bytes: u64
-    pub file_count: u64
 }
 
 @derive(Eq, Show)
@@ -56,6 +68,7 @@ pub struct RestorePreviewRow {
 pub enum AppEffect {
     None
     RefreshDevices
+    LoadBrowserDir
     RunUsbInit { device_path: str, confirm_basename: str }
     RunScan
     RunBackup
@@ -81,9 +94,29 @@ pub enum AppMsg {
     CloseEraseModal
     SetEraseConfirmInput { text: str }
     ConfirmErase
-    ToggleFolder { key: str }
-    SetCustomFolderInput { text: str }
-    AddCustomFolder
+    SetHomeDir { text: str }
+    ReloadHome
+    BrowserOpenDir { rel_path: str }
+    BrowserUp
+    ToggleShowHidden
+    SetBrowserFilter { text: str }
+    BrowserPrevPage
+    BrowserNextPage
+    TogglePath { rel_path: str }
+    SelectAllInBrowserDir
+    ClearAllIncludes
+    SetCustomPathInput { text: str }
+    AddCustomIncludePath
+    RemoveIncludePath { rel_path: str }
+    SetExcludeInput { text: str }
+    AddExcludePattern
+    RemoveExcludePattern { pattern: str }
+    RefreshScan
+    SetPreviewTab { tab: PreviewTab }
+    SetPreviewFilter { text: str }
+    PreviewPrevPage
+    PreviewNextPage
+    SetBackupOutDir { text: str }
     ToggleCipher
     SetPassphrase { text: str }
     SetPassphraseConfirm { text: str }
@@ -103,6 +136,9 @@ pub enum AppMsg {
     Quit
 }
 
+pub const BROWSER_PAGE_SIZE: u64 = 12u64
+pub const PREVIEW_PAGE_SIZE: u64 = 15u64
+
 pub struct AppState {
     pub mode: AppMode = .Prepare
     pub step: PrepareStep = .Drive
@@ -118,9 +154,27 @@ pub struct AppState {
     pub erase_modal_open: bool = false
     pub erase_confirm_input: str = ""
 
-    pub folders: Vec<BackupFolderItem> = []
-    pub custom_folder_input: str = ""
-    pub scan_preview_paths: Vec<str> = []
+    pub browser_dir: str = ""
+    pub browser_show_hidden: bool = true
+    pub browser_filter: str = ""
+    pub browser_page: u64 = 0u64
+    pub browser_entries: Vec<BrowserEntry> = []
+    pub include_paths: Vec<str> = []
+    pub exclude_patterns: Vec<str> = []
+    pub custom_path_input: str = ""
+    pub exclude_input: str = ""
+    pub backup_out_dir: str = "/media/BLOOT_DATA/bloot"
+    pub scan_fresh: bool = false
+    pub scan_total_files: u64 = 0u64
+    pub scan_total_dirs: u64 = 0u64
+    pub scan_total_symlinks: u64 = 0u64
+    pub scan_total_bytes: u64 = 0u64
+    pub scan_entries: Vec<ScanEntry> = []
+    pub scan_skipped: Vec<ScanSkipped> = []
+    pub preview_tab: PreviewTab = .Included
+    pub preview_filter: str = ""
+    pub preview_page: u64 = 0u64
+
     pub cipher: CipherKind = .Gpg
     pub passphrase: str = ""
     pub passphrase_confirm: str = ""
@@ -158,58 +212,15 @@ pub struct AppState {
     pub error_msg: str = ""
 }
 
-pub fn default_backup_folders() -> Vec<BackupFolderItem> {
-    [
-        BackupFolderItem {
-            key: "documents"
-            label: "Documents"
-            rel_path: "Documents"
-            enabled: true
-            size_bytes: 420_000_000u64
-            file_count: 148u64
-        },
-        BackupFolderItem {
-            key: "pictures"
-            label: "Pictures"
-            rel_path: "Pictures"
-            enabled: true
-            size_bytes: 1_250_000_000u64
-            file_count: 312u64
-        },
-        BackupFolderItem {
-            key: "projects"
-            label: "Projects"
-            rel_path: "Projects"
-            enabled: true
-            size_bytes: 890_000_000u64
-            file_count: 1840u64
-        },
-        BackupFolderItem {
-            key: "ssh_git"
-            label: ".ssh and Git"
-            rel_path: ".ssh"
-            enabled: true
-            size_bytes: 64_000u64
-            file_count: 12u64
-        },
-        BackupFolderItem {
-            key: "app_configs"
-            label: "App Configs"
-            rel_path: ".config"
-            enabled: false
-            size_bytes: 180_000_000u64
-            file_count: 430u64
-        },
-    ]
-}
-
 pub fn default_app_state(home_dir: str) -> AppState {
     let target = if home_dir.is_empty() { "/home/user" } else { home_dir.clone() }
+    let cfg = default_config()
     AppState {
-        folders: default_backup_folders()
+        exclude_patterns: cfg.exclude
         home_dir: target.clone()
         restore_target_home: target
         restore_backup_path: "/media/BLOOT_DATA/bloot"
+        backup_out_dir: "/media/BLOOT_DATA/bloot"
     }
 }
 
@@ -291,10 +302,26 @@ pub fn sample_test_state() -> AppState {
     let st = default_app_state("/home/demo")
     st.devices = candidates
     st.usb_free_bytes = 63_400_000_000u64
-    st.scan_preview_paths = [
-        "Documents/notes.md",
-        "Projects/bloot/core/backup.blood",
-        ".ssh/id_ed25519",
+    st.browser_entries = [
+        BrowserEntry { name: "Documents", rel_path: "Documents", kind: EntryKind.Dir, size_bytes: 0u64 },
+        BrowserEntry { name: "Projects", rel_path: "Projects", kind: EntryKind.Dir, size_bytes: 0u64 },
+        BrowserEntry { name: ".ssh", rel_path: ".ssh", kind: EntryKind.Dir, size_bytes: 0u64 },
+        BrowserEntry { name: ".bashrc", rel_path: ".bashrc", kind: EntryKind.File, size_bytes: 3_520u64 },
+    ]
+    st.include_paths = [".ssh", "Documents"]
+    st.scan_fresh = true
+    st.scan_total_files = 3u64
+    st.scan_total_dirs = 2u64
+    st.scan_total_symlinks = 0u64
+    st.scan_total_bytes = 12_800u64
+    st.scan_entries = [
+        ScanEntry { rel_path: ".ssh", kind: EntryKind.Dir, mode: 0o700u32, size: 0u64, link_target: "" },
+        ScanEntry { rel_path: ".ssh/id_ed25519", kind: EntryKind.File, mode: 0o600u32, size: 464u64, link_target: "" },
+        ScanEntry { rel_path: "Documents", kind: EntryKind.Dir, mode: 0o755u32, size: 0u64, link_target: "" },
+        ScanEntry { rel_path: "Documents/notes.md", kind: EntryKind.File, mode: 0o644u32, size: 12_336u64, link_target: "" },
+    ]
+    st.scan_skipped = [
+        ScanSkipped { rel_path: "Documents/.cache", reason: "excluded" },
     ]
     st.iso_path = "/home/demo/Downloads/alpine-standard-3.21.0-x86_64.iso"
     st
@@ -347,7 +374,6 @@ pub fn truncate_middle(s: str, max_chars: u64) -> str {
     let keep = max_chars - 3u64
     let head = keep / 2u64
     let tail = keep - head
-    // Snap byte boundaries to UTF-8 scalar starts so slices stay valid UTF-8.
     let h_end = head
     while h_end > 0u64 && h_end < bs.len && (bs[h_end] & 0xC0u8) == 0x80u8 {
         h_end -= 1u64
@@ -364,6 +390,305 @@ pub fn truncate_middle(s: str, max_chars: u64) -> str {
     out.push("...")
     out.push(s[t_start..bs.len])
     out
+}
+
+pub fn exact_exclude_pattern_for(rel_path: str) -> str {
+    if rel_path.contains("/") {
+        rel_path.clone()
+    } else {
+        "./$rel_path"
+    }
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0u64 && bs[end - 1u64] == 47u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+pub fn normalize_user_rel_path(home_dir: str, raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let candidate = if trimmed.starts_with("~/") {
+        trimmed[2u64..trimmed.len].clone()
+    } else if trimmed.starts_with("./") {
+        trimmed[2u64..trimmed.len].clone()
+    } else if trimmed.starts_with("/") {
+        let norm_home = trim_trailing_slashes(home_dir)
+        let prefix = "$norm_home/"
+        if trimmed.starts_with(prefix) {
+            trimmed[prefix.len..trimmed.len].clone()
+        } else {
+            return .None
+        }
+    } else {
+        trimmed.clone()
+    }
+    let clean = trim_trailing_slashes(candidate)
+    if clean.is_empty() {
+        return .None
+    }
+    match try validate_rel_path(clean) {
+        .Ok(_) => .Some(clean)
+        .Err(_) => .None
+    }
+}
+
+pub fn path_is_covered_by(rel_path: str, ancestor: str) -> bool {
+    rel_path == ancestor || rel_path.starts_with("$ancestor/")
+}
+
+pub fn path_selection_state(st: AppState, rel_path: str) -> PathSelectState {
+    if is_excluded(rel_path, st.exclude_patterns) {
+        return .Excluded
+    }
+    for inc in st.include_paths {
+        if path_is_covered_by(rel_path, inc) {
+            return .Included
+        }
+    }
+    let child_prefix = "$rel_path/"
+    for inc in st.include_paths {
+        if inc.starts_with(child_prefix) {
+            return .Partial
+        }
+    }
+    .NotSelected
+}
+
+priv fn remove_exact_exclude_for(mut patterns: Vec<str>, rel_path: str) -> bool {
+    let exact = exact_exclude_pattern_for(rel_path)
+    let slash = "$rel_path/"
+    let kept: Vec<str> = []
+    let removed = false
+    for p in patterns {
+        if p == rel_path || p == exact || p == slash {
+            removed = true
+        } else {
+            kept.push(p.clone())
+        }
+    }
+    patterns = kept
+    removed
+}
+
+priv fn add_include_normalized(mut st: AppState, rel_path: str) {
+    let _ = remove_exact_exclude_for(mut st.exclude_patterns, rel_path)
+    let kept: Vec<str> = []
+    let already_covered = false
+    for inc in st.include_paths {
+        if path_is_covered_by(rel_path, inc) {
+            already_covered = true
+            kept.push(inc.clone())
+        } else if path_is_covered_by(inc, rel_path) {
+            // Child entry is now covered by adding its ancestor.
+        } else {
+            kept.push(inc.clone())
+        }
+    }
+    if !already_covered {
+        kept.push(rel_path.clone())
+    }
+    kept.sort()
+    st.include_paths = kept
+}
+
+pub fn toggle_path_selection(mut st: AppState, rel_path: str) {
+    let cur = path_selection_state(st, rel_path)
+    match cur {
+        .NotSelected | .Partial => {
+            add_include_normalized(mut st, rel_path)
+            st.error_msg = ""
+            st.notice = "Included $rel_path"
+        }
+        .Included => {
+            let direct = false
+            let kept: Vec<str> = []
+            for inc in st.include_paths {
+                if inc == rel_path {
+                    direct = true
+                } else {
+                    kept.push(inc.clone())
+                }
+            }
+            if direct {
+                st.include_paths = kept
+                st.notice = "Removed $rel_path from selection."
+            } else {
+                // Included via an ancestor folder: add an exact exclusion so the user can cherry-pick it out.
+                let pat = exact_exclude_pattern_for(rel_path)
+                let exists = false
+                for p in st.exclude_patterns {
+                    if p == pat {
+                        exists = true
+                    }
+                }
+                if !exists {
+                    st.exclude_patterns.push(pat.clone())
+                }
+                st.notice = "Excluded $rel_path (added rule '$pat')."
+            }
+        }
+        .Excluded => {
+            let removed = remove_exact_exclude_for(mut st.exclude_patterns, rel_path)
+            if is_excluded(rel_path, st.exclude_patterns) {
+                st.notice = "$rel_path is still excluded by a wildcard/name rule; remove it in Exclusions below."
+            } else if removed {
+                st.notice = "Removed exclusion for $rel_path."
+            }
+        }
+    }
+}
+
+priv fn parent_rel_dir(rel_dir: str) -> str {
+    let bs: [u8] = rel_dir
+    let i = bs.len
+    while i > 0u64 {
+        i -= 1u64
+        if bs[i] == 47u8 {
+            return rel_dir[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+pub fn filtered_browser_entries(st: AppState) -> Vec<BrowserEntry> {
+    let needle = std.text.ascii_lower_str(st.browser_filter.trim())
+    let out: Vec<BrowserEntry> = []
+    for e in st.browser_entries {
+        if !st.browser_show_hidden && e.name.starts_with(".") {
+            continue
+        }
+        if !needle.is_empty() {
+            let low = std.text.ascii_lower_str(e.name)
+            if !low.contains(needle) {
+                continue
+            }
+        }
+        out.push(BrowserEntry {
+            name: e.name.clone()
+            rel_path: e.rel_path.clone()
+            kind: e.kind
+            size_bytes: e.size_bytes
+        })
+    }
+    out
+}
+
+pub fn filtered_scan_entries(st: AppState) -> Vec<ScanEntry> {
+    let needle = std.text.ascii_lower_str(st.preview_filter.trim())
+    let out: Vec<ScanEntry> = []
+    for e in st.scan_entries {
+        if !needle.is_empty() {
+            let low = std.text.ascii_lower_str(e.rel_path)
+            if !low.contains(needle) {
+                continue
+            }
+        }
+        out.push(ScanEntry {
+            rel_path: e.rel_path.clone()
+            kind: e.kind
+            mode: e.mode
+            size: e.size
+            link_target: e.link_target.clone()
+        })
+    }
+    out
+}
+
+pub fn filtered_scan_skipped(st: AppState) -> Vec<ScanSkipped> {
+    let needle = std.text.ascii_lower_str(st.preview_filter.trim())
+    let out: Vec<ScanSkipped> = []
+    for s in st.scan_skipped {
+        if !needle.is_empty() {
+            let low = std.text.ascii_lower_str(s.rel_path)
+            if !low.contains(needle) {
+                continue
+            }
+        }
+        out.push(ScanSkipped {
+            rel_path: s.rel_path.clone()
+            reason: s.reason.clone()
+        })
+    }
+    out
+}
+
+pub fn total_pages(item_count: u64, page_size: u64) -> u64 {
+    if item_count == 0u64 || page_size == 0u64 {
+        return 1u64
+    }
+    (item_count + page_size - 1u64) / page_size
+}
+
+pub fn load_browser_entries_fs(home_dir: str, browser_dir: str) -> Vec<BrowserEntry> needs { std.sys.Fs } fails { BlootError } {
+    let abs_dir = if browser_dir.is_empty() {
+        home_dir.clone()
+    } else {
+        std.path.join(home_dir, browser_dir)
+    }
+    let children = std.sys.Fs.list(abs_dir) catch {
+        e => fail BlootError.Io { err: e }
+    }
+    let names: Vec<str> = []
+    for c in children {
+        names.push(c.name.clone())
+    }
+    names.sort()
+
+    let dirs: Vec<BrowserEntry> = []
+    let files: Vec<BrowserEntry> = []
+    for name in names {
+        let rel = if browser_dir.is_empty() { name.clone() } else { std.path.join(browser_dir, name) }
+        let abs = std.path.join(abs_dir, name)
+        let st_res = try std.sys.Fs.lstat(abs)
+        match st_res {
+            .Ok(st) => {
+                match st.kind {
+                    std.sys.FileKind.Dir => {
+                        dirs.push(BrowserEntry {
+                            name: name.clone()
+                            rel_path: rel
+                            kind: EntryKind.Dir
+                            size_bytes: 0u64
+                        })
+                    }
+                    std.sys.FileKind.File => {
+                        files.push(BrowserEntry {
+                            name: name.clone()
+                            rel_path: rel
+                            kind: EntryKind.File
+                            size_bytes: st.len
+                        })
+                    }
+                    std.sys.FileKind.Symlink => {
+                        files.push(BrowserEntry {
+                            name: name.clone()
+                            rel_path: rel
+                            kind: EntryKind.Symlink
+                            size_bytes: 0u64
+                        })
+                    }
+                    std.sys.FileKind.Other => ()
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    for f in files {
+        dirs.push(BrowserEntry {
+            name: f.name.clone()
+            rel_path: f.rel_path.clone()
+            kind: f.kind
+            size_bytes: f.size_bytes
+        })
+    }
+    dirs
 }
 
 pub fn selected_device_is_eligible(st: AppState) -> bool {
@@ -389,23 +714,7 @@ pub fn can_confirm_erase(st: AppState) -> bool {
 }
 
 pub fn selected_backup_bytes(st: AppState) -> u64 {
-    let total: u64 = 0u64
-    for f in st.folders {
-        if f.enabled {
-            total += f.size_bytes
-        }
-    }
-    total
-}
-
-pub fn selected_backup_count(st: AppState) -> u64 {
-    let count: u64 = 0u64
-    for f in st.folders {
-        if f.enabled {
-            count += 1u64
-        }
-    }
-    count
+    st.scan_total_bytes
 }
 
 pub fn backup_space_ratio(st: AppState) -> f32 {
@@ -445,7 +754,7 @@ pub fn can_start_backup(st: AppState) -> bool {
     if st.backup_running {
         return false
     }
-    if selected_backup_count(st) == 0u64 {
+    if st.include_paths.is_empty() {
         return false
     }
     if !backup_fits_usb(st) {
@@ -494,6 +803,17 @@ priv fn invalidate_verify(mut st: AppState) {
     st.verify_grub = .Pending
 }
 
+priv fn clear_scan_results(mut st: AppState) {
+    st.scan_fresh = true
+    st.scan_total_files = 0u64
+    st.scan_total_dirs = 0u64
+    st.scan_total_symlinks = 0u64
+    st.scan_total_bytes = 0u64
+    st.scan_entries = []
+    st.scan_skipped = []
+    st.preview_page = 0u64
+}
+
 pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
     match msg {
         .SetMode { mode } => {
@@ -509,6 +829,9 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
             st.erase_modal_open = false
             st.erase_confirm_input = ""
             st.error_msg = ""
+            if (step is .Backup) && st.browser_entries.is_empty() {
+                return .LoadBrowserDir
+            }
             .None
         }
         .ToggleTheme => {
@@ -583,37 +906,214 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
             st.error_msg = ""
             .RunUsbInit { device_path: dev_path, confirm_basename: confirm }
         }
-        .ToggleFolder { key } => {
-            let i: u64 = 0u64
-            while i < st.folders.len() {
-                if st.folders[i].key == key {
-                    st.folders[i].enabled = !st.folders[i].enabled
-                    break
+        .SetHomeDir { text } => {
+            st.home_dir = text.clone()
+            .None
+        }
+        .ReloadHome => {
+            st.browser_dir = ""
+            st.browser_page = 0u64
+            st.error_msg = ""
+            .LoadBrowserDir
+        }
+        .BrowserOpenDir { rel_path } => {
+            match try validate_rel_path(rel_path) {
+                .Ok(_) => {
+                    st.browser_dir = rel_path.clone()
+                    st.browser_page = 0u64
+                    st.browser_filter = ""
+                    st.error_msg = ""
+                    .LoadBrowserDir
                 }
-                i += 1u64
+                .Err(_) => {
+                    st.error_msg = "Refused unsafe directory path: $rel_path"
+                    .None
+                }
             }
-            .None
         }
-        .SetCustomFolderInput { text } => {
-            st.custom_folder_input = text.clone()
-            .None
-        }
-        .AddCustomFolder => {
-            let trimmed = st.custom_folder_input.trim().clone()
-            if trimmed.is_empty() {
+        .BrowserUp => {
+            if st.browser_dir.is_empty() {
                 return .None
             }
-            let key = "custom_${st.folders.len()}"
-            st.folders.push(BackupFolderItem {
-                key: key
-                label: trimmed.clone()
-                rel_path: trimmed
-                enabled: true
-                size_bytes: 25_000_000u64
-                file_count: 12u64
-            })
-            st.custom_folder_input = ""
-            st.notice = "Added custom folder to backup list."
+            st.browser_dir = parent_rel_dir(st.browser_dir)
+            st.browser_page = 0u64
+            st.browser_filter = ""
+            .LoadBrowserDir
+        }
+        .ToggleShowHidden => {
+            st.browser_show_hidden = !st.browser_show_hidden
+            st.browser_page = 0u64
+            .None
+        }
+        .SetBrowserFilter { text } => {
+            st.browser_filter = text.clone()
+            st.browser_page = 0u64
+            .None
+        }
+        .BrowserPrevPage => {
+            if st.browser_page > 0u64 {
+                st.browser_page -= 1u64
+            }
+            .None
+        }
+        .BrowserNextPage => {
+            let pages = total_pages(filtered_browser_entries(st).len(), BROWSER_PAGE_SIZE)
+            if st.browser_page + 1u64 < pages {
+                st.browser_page += 1u64
+            }
+            .None
+        }
+        .TogglePath { rel_path } => {
+            toggle_path_selection(mut st, rel_path)
+            st.scan_fresh = false
+            st.preview_page = 0u64
+            if st.include_paths.is_empty() {
+                clear_scan_results(mut st)
+                return .None
+            }
+            .RunScan
+        }
+        .SelectAllInBrowserDir => {
+            let visible = filtered_browser_entries(st)
+            for e in visible {
+                if !is_excluded(e.rel_path, st.exclude_patterns) {
+                    add_include_normalized(mut st, e.rel_path)
+                }
+            }
+            st.scan_fresh = false
+            st.preview_page = 0u64
+            st.notice = "Selected all non-excluded items in current folder."
+            if st.include_paths.is_empty() {
+                clear_scan_results(mut st)
+                return .None
+            }
+            .RunScan
+        }
+        .ClearAllIncludes => {
+            st.include_paths = []
+            clear_scan_results(mut st)
+            st.notice = "Cleared all selected backup paths."
+            .None
+        }
+        .SetCustomPathInput { text } => {
+            st.custom_path_input = text.clone()
+            .None
+        }
+        .AddCustomIncludePath => {
+            match normalize_user_rel_path(st.home_dir, st.custom_path_input) {
+                .Some(clean) => {
+                    add_include_normalized(mut st, clean)
+                    st.custom_path_input = ""
+                    st.error_msg = ""
+                    st.scan_fresh = false
+                    st.preview_page = 0u64
+                    st.notice = "Added $clean to backup selection."
+                    .RunScan
+                }
+                .None => {
+                    st.error_msg = "Enter a valid relative path inside ${st.home_dir} (no '..' traversal)."
+                    .None
+                }
+            }
+        }
+        .RemoveIncludePath { rel_path } => {
+            let kept: Vec<str> = []
+            for inc in st.include_paths {
+                if inc != rel_path {
+                    kept.push(inc.clone())
+                }
+            }
+            st.include_paths = kept
+            st.scan_fresh = false
+            st.preview_page = 0u64
+            if st.include_paths.is_empty() {
+                clear_scan_results(mut st)
+                return .None
+            }
+            .RunScan
+        }
+        .SetExcludeInput { text } => {
+            st.exclude_input = text.clone()
+            .None
+        }
+        .AddExcludePattern => {
+            let pat = st.exclude_input.trim().clone()
+            if pat.is_empty() {
+                return .None
+            }
+            let exists = false
+            for p in st.exclude_patterns {
+                if p == pat {
+                    exists = true
+                }
+            }
+            if !exists {
+                st.exclude_patterns.push(pat.clone())
+            }
+            st.exclude_input = ""
+            st.scan_fresh = false
+            st.preview_page = 0u64
+            st.notice = "Added exclusion rule '$pat'."
+            if st.include_paths.is_empty() {
+                return .None
+            }
+            .RunScan
+        }
+        .RemoveExcludePattern { pattern } => {
+            let kept: Vec<str> = []
+            for p in st.exclude_patterns {
+                if p != pattern {
+                    kept.push(p.clone())
+                }
+            }
+            st.exclude_patterns = kept
+            st.scan_fresh = false
+            st.preview_page = 0u64
+            st.notice = "Removed exclusion rule '$pattern'."
+            if st.include_paths.is_empty() {
+                return .None
+            }
+            .RunScan
+        }
+        .RefreshScan => {
+            st.error_msg = ""
+            st.preview_page = 0u64
+            if st.include_paths.is_empty() {
+                clear_scan_results(mut st)
+                st.notice = "No files selected."
+                return .None
+            }
+            .RunScan
+        }
+        .SetPreviewTab { tab } => {
+            st.preview_tab = tab
+            st.preview_page = 0u64
+            .None
+        }
+        .SetPreviewFilter { text } => {
+            st.preview_filter = text.clone()
+            st.preview_page = 0u64
+            .None
+        }
+        .PreviewPrevPage => {
+            if st.preview_page > 0u64 {
+                st.preview_page -= 1u64
+            }
+            .None
+        }
+        .PreviewNextPage => {
+            let count = match st.preview_tab {
+                .Included => filtered_scan_entries(st).len()
+                .Skipped => filtered_scan_skipped(st).len()
+            }
+            let pages = total_pages(count, PREVIEW_PAGE_SIZE)
+            if st.preview_page + 1u64 < pages {
+                st.preview_page += 1u64
+            }
+            .None
+        }
+        .SetBackupOutDir { text } => {
+            st.backup_out_dir = text.clone()
             .None
         }
         .ToggleCipher => {
@@ -633,15 +1133,15 @@ pub fn reduce_app_msg(mut st: AppState, msg: AppMsg) -> AppEffect {
         }
         .StartBackup => {
             if !can_start_backup(st) {
-                st.error_msg = "Check folder selection, free USB space, and passphrase before starting backup."
+                st.error_msg = "Select at least one file or folder, verify USB free space, and confirm your passphrase."
                 return .None
             }
             st.backup_running = true
             st.backup_progress_pct = 15u32
-            st.backup_progress_path = if st.scan_preview_paths.len() > 0u64 {
-                st.scan_preview_paths[0u64].clone()
+            st.backup_progress_path = if st.scan_entries.len() > 0u64 {
+                st.scan_entries[0u64].rel_path.clone()
             } else {
-                "Documents/archive.tar.zst"
+                st.include_paths[0u64].clone()
             }
             st.error_msg = ""
             .RunBackup
@@ -732,6 +1232,21 @@ pub fn apply_simulated_effect(mut st: AppState, eff: AppEffect) {
         .RefreshDevices => {
             st.notice = "Detected ${st.devices.len()} block device(s)."
         }
+        .LoadBrowserDir => {
+            if st.browser_dir == "Projects" {
+                st.browser_entries = [
+                    BrowserEntry { name: "bloot", rel_path: "Projects/bloot", kind: EntryKind.Dir, size_bytes: 0u64 },
+                    BrowserEntry { name: "notes.txt", rel_path: "Projects/notes.txt", kind: EntryKind.File, size_bytes: 2_048u64 },
+                ]
+            } else {
+                st.browser_entries = [
+                    BrowserEntry { name: "Documents", rel_path: "Documents", kind: EntryKind.Dir, size_bytes: 0u64 },
+                    BrowserEntry { name: "Projects", rel_path: "Projects", kind: EntryKind.Dir, size_bytes: 0u64 },
+                    BrowserEntry { name: ".ssh", rel_path: ".ssh", kind: EntryKind.Dir, size_bytes: 0u64 },
+                    BrowserEntry { name: ".bashrc", rel_path: ".bashrc", kind: EntryKind.File, size_bytes: 3_520u64 },
+                ]
+            }
+        }
         .RunUsbInit { device_path, .. } => {
             st.usb_prepared = true
             invalidate_verify(mut st)
@@ -739,23 +1254,39 @@ pub fn apply_simulated_effect(mut st: AppState, eff: AppEffect) {
             st.step = .Backup
         }
         .RunScan => {
-            st.notice = "Home scan complete."
+            let entries: Vec<ScanEntry> = []
+            let total_bytes: u64 = 0u64
+            let total_files: u64 = 0u64
+            for inc in st.include_paths {
+                if !is_excluded(inc, st.exclude_patterns) {
+                    entries.push(ScanEntry {
+                        rel_path: inc.clone()
+                        kind: EntryKind.File
+                        mode: 0o644u32
+                        size: 4_096u64
+                        link_target: ""
+                    })
+                    total_files += 1u64
+                    total_bytes += 4_096u64
+                }
+            }
+            st.scan_entries = entries
+            st.scan_total_files = total_files
+            st.scan_total_dirs = 0u64
+            st.scan_total_symlinks = 0u64
+            st.scan_total_bytes = total_bytes
+            st.scan_fresh = true
+            st.notice = "Scan preview updated: ${total_files} item(s) (${format_bytes(total_bytes)})."
         }
         .RunBackup => {
             st.backup_running = false
             st.backup_progress_pct = 100u32
             st.backup_done = true
             st.backup_bytes = selected_backup_bytes(st)
-            let files: u64 = 0u64
-            for f in st.folders {
-                if f.enabled {
-                    files += f.file_count
-                }
-            }
-            st.backup_files = files
+            st.backup_files = st.scan_total_files
             st.backup_progress_path = "backup.tar.zst.gpg"
             invalidate_verify(mut st)
-            st.notice = "Encrypted backup complete (${files} files)."
+            st.notice = "Encrypted backup complete (${st.backup_files} files)."
         }
         .CancelBackup => {
             st.backup_running = false
@@ -840,17 +1371,45 @@ priv fn ui_path_basename(path: str) -> str {
     path.clone()
 }
 
-priv fn build_config_from_state(st: AppState) -> BlootConfig {
+pub fn build_config_from_state(st: AppState) -> BlootConfig {
     let cfg = default_config()
     cfg.cipher = st.cipher
     let inc: Vec<str> = []
-    for f in st.folders {
-        if f.enabled {
-            inc.push(f.rel_path.clone())
-        }
+    for p in st.include_paths {
+        inc.push(p.clone())
+    }
+    let exc: Vec<str> = []
+    for p in st.exclude_patterns {
+        exc.push(p.clone())
     }
     cfg.include = inc
+    cfg.exclude = exc
     cfg
+}
+
+priv fn run_live_scan_into_state(mut st: AppState) needs { std.sys.Fs } {
+    if st.include_paths.is_empty() {
+        clear_scan_results(mut st)
+        return
+    }
+    let cfg = build_config_from_state(st)
+    let res = try scan_home(st.home_dir, cfg)
+    match res {
+        .Ok(rep) => {
+            st.scan_entries = rep.entries
+            st.scan_skipped = rep.skipped
+            st.scan_total_files = rep.file_count
+            st.scan_total_dirs = rep.dir_count
+            st.scan_total_symlinks = rep.symlink_count
+            st.scan_total_bytes = rep.total_bytes
+            st.scan_fresh = true
+            st.preview_page = 0u64
+            st.notice = "Exact scan: ${rep.file_count} files, ${rep.dir_count} dirs, ${rep.symlink_count} links (${format_bytes(rep.total_bytes)}), ${st.scan_skipped.len()} skipped."
+        }
+        .Err(e) => {
+            st.error_msg = "Scan failed: $e"
+        }
+    }
 }
 
 pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs, std.sys.Process, std.sys.Env, CryptoCodec, FileModes } {
@@ -866,6 +1425,21 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
                 }
                 .Err(e) => {
                     st.error_msg = "Failed to list block devices: $e"
+                }
+            }
+        }
+        .LoadBrowserDir => {
+            let res = try load_browser_entries_fs(st.home_dir, st.browser_dir)
+            match res {
+                .Ok(entries) => {
+                    st.browser_entries = entries
+                    st.browser_page = 0u64
+                    if !st.include_paths.is_empty() && !st.scan_fresh {
+                        run_live_scan_into_state(mut st)
+                    }
+                }
+                .Err(e) => {
+                    st.error_msg = "Failed to list directory: $e"
                 }
             }
         }
@@ -888,26 +1462,12 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             }
         }
         .RunScan => {
-            let cfg = build_config_from_state(st)
-            let res = try scan_home(st.home_dir, cfg)
-            match res {
-                .Ok(rep) => {
-                    let paths: Vec<str> = []
-                    let limit = if rep.entries.len() < 12u64 { rep.entries.len() } else { 12u64 }
-                    for i in 0u64..limit {
-                        paths.push(rep.entries[i].rel_path.clone())
-                    }
-                    st.scan_preview_paths = paths
-                    st.notice = "Scanned ${rep.file_count} files (${format_bytes(rep.total_bytes)})."
-                }
-                .Err(e) => {
-                    st.error_msg = "Scan failed: $e"
-                }
-            }
+            run_live_scan_into_state(mut st)
         }
         .RunBackup => {
             let cfg = build_config_from_state(st)
-            let out_dir = "${st.data_mount}/bloot"
+            let trimmed_out = st.backup_out_dir.trim()
+            let out_dir = if trimmed_out.is_empty() { "${st.data_mount}/bloot" } else { trimmed_out.clone() }
             let res = try run_backup(BackupOptions {
                 home_dir: st.home_dir.clone()
                 out_dir: out_dir
@@ -933,7 +1493,8 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
         }
         .CancelBackup => {
             let ext = CryptoCodec.extension()
-            let out_dir = "${st.data_mount}/bloot"
+            let trimmed_out = st.backup_out_dir.trim()
+            let out_dir = if trimmed_out.is_empty() { "${st.data_mount}/bloot" } else { trimmed_out.clone() }
             let res = try recover_backup_dir(out_dir, ext)
             match res {
                 .Ok(_) => st.notice = "Backup cancelled; temporary files cleaned."
@@ -986,7 +1547,8 @@ pub fn execute_live_effect(mut st: AppState, eff: AppEffect) needs { std.sys.Fs,
             }
         }
         .RunVerify => {
-            let backup_dir = "${st.data_mount}/bloot"
+            let trimmed_out = st.backup_out_dir.trim()
+            let backup_dir = if trimmed_out.is_empty() { "${st.data_mount}/bloot" } else { trimmed_out.clone() }
             let res = try run_verify(VerifyOptions {
                 backup_dir: backup_dir
                 secret: st.passphrase.clone()
