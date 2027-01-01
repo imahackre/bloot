@@ -732,3 +732,61 @@ test "layer2 deterministic toctou mid backup mutation fails cleanly without losi
         assert v.verified_files == 1u64
     }
 }
+
+test "chained relative symlinks like .blood backup verify and restore cleanly" {
+    provide { std.sys.MemFs, NoopModes, SimCrypto } {
+        std.sys.Fs.make_dir_all("/home/.blood/bin")?
+        std.sys.Fs.make_dir_all("/home/.blood/toolchains/v0.0.28")?
+        std.sys.write_text("/home/.blood/toolchains/v0.0.28/blood", "blood-bin-bytes")?
+        std.sys.write_text("/home/.blood/toolchains/v0.0.28/blood-dev", "blood-dev-bytes")?
+        std.sys.Fs.symlink("../default/blood", "/home/.blood/bin/blood")?
+        std.sys.Fs.symlink("../default/blood-dev", "/home/.blood/bin/blood-dev")?
+        std.sys.Fs.symlink("toolchains/v0.0.28", "/home/.blood/default")?
+
+        let cfg = BlootConfig {
+            cipher: CipherKind.Gpg
+            include: [".blood"]
+            exclude: []
+            zstd_window_log: 12u32
+            max_restore_bytes: 0u64
+            verify_drop_cache: false
+            emergency_script: false
+        }
+
+        let bk = run_backup(BackupOptions {
+            home_dir: "/home"
+            out_dir: "/usb/bloot"
+            config: cfg
+            secret: "blood-chain-pass"
+        })?
+        assert bk.file_count == 2u64
+        assert bk.symlink_count == 3u64
+
+        let ver = run_verify(VerifyOptions {
+            backup_dir: "/usb/bloot"
+            secret: "blood-chain-pass"
+            work_dir: "/work"
+            drop_cache: false
+        })?
+        assert ver.verified_files == 2u64
+        assert ver.verified_symlinks == 3u64
+
+        let rst = run_restore(RestoreOptions {
+            backup_dir: "/usb/bloot"
+            target_home: "/restored"
+            secret: "blood-chain-pass"
+            timestamp: "2027-01-01"
+            work_dir: "/work"
+            dry_run: false
+        })?
+        assert rst.files_restored == 2u64
+        assert rst.symlinks_restored == 3u64
+        assert std.sys.Fs.read_link("/restored/.blood/bin/blood")? == "../default/blood"
+        assert std.sys.Fs.read_link("/restored/.blood/default")? == "toolchains/v0.0.28"
+        assert std.sys.Fs.read_text("/restored/.blood/toolchains/v0.0.28/blood")? == "blood-bin-bytes"
+
+        // Hostile symlink-ladder with '..' after descending must still be rejected.
+        let ladder = try validate_symlink_target("a/b/link", "../pivot/..")
+        assert ladder.is_err()
+    }
+}

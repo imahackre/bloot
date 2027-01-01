@@ -204,6 +204,8 @@ priv fn drain_extract_reader(
     timestamp: str,
     expected_map: Map<str, ManifestEntry>,
     has_manifest: bool,
+    mut seen: Set<str>,
+    mut seen_symlinks: Set<str>,
     mut active_fd: Option<std.os.Fd>,
     mut active_file: Option<ActiveRestoreFile>,
     mut temp_counter: u64,
@@ -223,16 +225,20 @@ priv fn drain_extract_reader(
             tar.Step.NeedMore => return false
             tar.Step.End => return true
             tar.Step.Entry { header } => {
-                validate_rel_path(header.path)?
+                let entry_path = normalize_tar_entry_path(header.path, header.kind)?
                 if header.kind == tar.Kind.Hardlink {
-                    fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                    fail BlootError.UnsupportedEntry { path: entry_path, kind: "hardlink" }
                 }
-                assert_no_symlink_ancestors(target_home, header.path)?
-                let abs_path = std.path.join(target_home, header.path)
-                let (final_mode, hardened) = effective_restore_mode(header.path, header.kind, header.mode)
+                if !seen.insert(entry_path.clone()) {
+                    fail BlootError.ManifestMismatch { path: entry_path, detail: "duplicate archive entry" }
+                }
+                check_no_archive_symlink_ancestor(entry_path, seen_symlinks)?
+                assert_no_symlink_ancestors(target_home, entry_path)?
+                let abs_path = std.path.join(target_home, entry_path)
+                let (final_mode, hardened) = effective_restore_mode(entry_path, header.kind, header.mode)
                 let expected_sha: Option<str> = if has_manifest {
-                    let .Some(me) = expected_map.lookup(header.path) else {
-                        fail BlootError.UnexpectedEntry { path: header.path }
+                    let .Some(me) = expected_map.lookup(entry_path) else {
+                        fail BlootError.UnexpectedEntry { path: entry_path }
                     }
                     if me.kind == EntryKind.File { .Some(me.sha256) } else { .None }
                 } else {
@@ -241,14 +247,14 @@ priv fn drain_extract_reader(
 
                 match header.kind {
                     tar.Kind.Directory => {
-                        ensure_safe_parent_dirs(target_home, header.path)?
+                        ensure_safe_parent_dirs(target_home, entry_path)?
                         let existing = path_exists_lstat(abs_path)?
                         let conflict = false
                         let replaced_path = ""
                         match existing {
                             .Some(std.sys.FileKind.Dir) => ()
                             .Some(_) => {
-                                replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                                replaced_path = move_conflict_aside(conflict_ctx, entry_path, abs_path)?
                                 conflict = true
                                 report.conflicts_moved += 1u64
                                 std.sys.Fs.create_dir_mode(abs_path, 0o700u32) catch {
@@ -267,7 +273,7 @@ priv fn drain_extract_reader(
                             report.ssh_modes_hardened += 1u64
                         }
                         report.items.push(RestorePlanItem {
-                            rel_path: header.path
+                            rel_path: entry_path
                             kind: EntryKind.Dir
                             size: 0u64
                             conflict: conflict
@@ -277,24 +283,25 @@ priv fn drain_extract_reader(
                         })
                     }
                     tar.Kind.Symlink => {
-                        validate_symlink_target(header.path, header.link)?
-                        ensure_safe_parent_dirs(target_home, header.path)?
+                        validate_symlink_target(entry_path, header.link)?
+                        ensure_safe_parent_dirs(target_home, entry_path)?
                         let existing = path_exists_lstat(abs_path)?
                         let conflict = false
                         let replaced_path = ""
                         if existing.is_some() {
-                            replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                            replaced_path = move_conflict_aside(conflict_ctx, entry_path, abs_path)?
                             conflict = true
                             report.conflicts_moved += 1u64
                         }
                         std.sys.Fs.symlink(header.link, abs_path) catch {
                             e => fail BlootError.Io { err: e }
                         }
+                        let _ = seen_symlinks.insert(entry_path.clone())
                         let parent = parent_or(abs_path, target_home)
                         sync_dir_path(parent)?
                         report.symlinks_restored += 1u64
                         report.items.push(RestorePlanItem {
-                            rel_path: header.path
+                            rel_path: entry_path
                             kind: EntryKind.Symlink
                             size: 0u64
                             conflict: conflict
@@ -304,12 +311,12 @@ priv fn drain_extract_reader(
                         })
                     }
                     tar.Kind.Regular => {
-                        ensure_safe_parent_dirs(target_home, header.path)?
+                        ensure_safe_parent_dirs(target_home, entry_path)?
                         let existing = path_exists_lstat(abs_path)?
                         let conflict = false
                         let replaced_path = ""
                         if existing.is_some() {
-                            replaced_path = move_conflict_aside(conflict_ctx, header.path, abs_path)?
+                            replaced_path = move_conflict_aside(conflict_ctx, entry_path, abs_path)?
                             conflict = true
                             report.conflicts_moved += 1u64
                         }
@@ -324,7 +331,7 @@ priv fn drain_extract_reader(
                         let prev = std.mem.replace(mut active_fd, .Some(move fd))
                         close_opt_fd_or_fail(move prev, .None)?
                         active_file = .Some(ActiveRestoreFile {
-                            rel_path: header.path.clone()
+                            rel_path: entry_path.clone()
                             abs_path: abs_path
                             tmp_path: tmp_path
                             parent_dir: parent
@@ -338,7 +345,7 @@ priv fn drain_extract_reader(
                             report.ssh_modes_hardened += 1u64
                         }
                         report.items.push(RestorePlanItem {
-                            rel_path: header.path
+                            rel_path: entry_path
                             kind: EntryKind.File
                             size: header.size
                             conflict: conflict
@@ -348,7 +355,7 @@ priv fn drain_extract_reader(
                         })
                     }
                     tar.Kind.Hardlink => {
-                        fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                        fail BlootError.UnsupportedEntry { path: entry_path, kind: "hardlink" }
                     }
                 }
             }
@@ -460,7 +467,9 @@ pub fn extract_tar_zst_safe(
         reject_large_window: true
     }
     let dec = std.compress.zstd.Decoder.with_options(dec_opts)
-    let reader = tar.Reader.with_options(tar.Options.extract())
+    let reader = tar.Reader.with_options(tar.Options.raw())
+    let seen = Set.new<str>()
+    let seen_symlinks = Set.new<str>()
     let in_fd = std.sys.Fs.open(tar_zst_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => fail BlootError.Io { err: e }
     }
@@ -530,6 +539,8 @@ pub fn extract_tar_zst_safe(
                     timestamp,
                     expected_map,
                     has_manifest,
+                    mut seen,
+                    mut seen_symlinks,
                     mut active_fd,
                     mut active_file,
                     mut temp_counter,
@@ -589,6 +600,8 @@ pub fn extract_tar_zst_safe(
                 timestamp,
                 expected_map,
                 has_manifest,
+                mut seen,
+                mut seen_symlinks,
                 mut active_fd,
                 mut active_file,
                 mut temp_counter,

@@ -31,15 +31,44 @@ pub fn validate_symlink_target(link_path: str, target: str) fails { BlootError }
     }
     let link_parts = link_path.split("/")
     let depth: i64 = if link_parts.len() > 0 { link_parts.len().to_i64() - 1 } else { 0 }
+    let descended = false
     let target_parts = target.split("/")
     for part in target_parts {
         if part == ".." {
+            if descended {
+                fail BlootError.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
+            }
             depth -= 1
             if depth < 0 {
                 fail BlootError.UnsafeSymlink { path: link_path.clone(), target: target.clone() }
             }
         } else if !part.is_empty() && part != "." {
+            descended = true
             depth += 1
+        }
+    }
+}
+
+pub fn normalize_tar_entry_path(raw_path: str, kind: tar.Kind) -> str fails { BlootError } {
+    let p = if kind == tar.Kind.Directory && raw_path.ends_with("/") && raw_path.len() > 1u64 {
+        raw_path[0..raw_path.len() - 1u64].clone()
+    } else {
+        raw_path.clone()
+    }
+    validate_rel_path(p)?
+    p
+}
+
+pub fn check_no_archive_symlink_ancestor(rel_path: str, seen_symlinks: Set<str>) fails { BlootError } {
+    let parts = rel_path.split("/")
+    if parts.len() <= 1u64 {
+        return
+    }
+    let prefix = ""
+    for i in 0..(parts.len() - 1u64) {
+        prefix = if prefix.is_empty() { parts[i].clone() } else { "$prefix/${parts[i]}" }
+        if seen_symlinks.contains(prefix) {
+            fail BlootError.SymlinkAncestor { path: rel_path.clone(), ancestor: prefix }
         }
     }
 }

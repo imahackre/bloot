@@ -31,6 +31,7 @@ priv fn drain_verify_reader(
     mut reader: tar.Reader,
     expected: Map<str, ManifestEntry>,
     mut seen: Set<str>,
+    mut seen_symlinks: Set<str>,
     mut active_entry: Option<ManifestEntry>,
     mut active_hasher: std.crypto.Sha256,
     mut active_bytes: u64,
@@ -47,55 +48,57 @@ priv fn drain_verify_reader(
             tar.Step.NeedMore => return false
             tar.Step.End => return true
             tar.Step.Entry { header } => {
-                validate_rel_path(header.path)?
+                let entry_path = normalize_tar_entry_path(header.path, header.kind)?
                 if header.kind == tar.Kind.Hardlink {
-                    fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                    fail BlootError.UnsupportedEntry { path: entry_path, kind: "hardlink" }
                 }
-                let .Some(me) = expected.lookup(header.path) else {
-                    fail BlootError.UnexpectedEntry { path: header.path }
+                check_no_archive_symlink_ancestor(entry_path, seen_symlinks)?
+                let .Some(me) = expected.lookup(entry_path) else {
+                    fail BlootError.UnexpectedEntry { path: entry_path }
                 }
-                if !seen.insert(header.path.clone()) {
-                    fail BlootError.ManifestMismatch { path: header.path, detail: "duplicate archive entry" }
+                if !seen.insert(entry_path.clone()) {
+                    fail BlootError.ManifestMismatch { path: entry_path, detail: "duplicate archive entry" }
                 }
                 let clean_mode = sanitize_mode(header.mode)
                 match header.kind {
                     tar.Kind.Directory => {
                         if me.kind != EntryKind.Dir {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-directory entry" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "expected non-directory entry" }
                         }
                         if clean_mode != sanitize_mode(me.mode) {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "directory mode mismatch" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "directory mode mismatch" }
                         }
                         verified_dirs += 1u64
                         active_entry = .None
                     }
                     tar.Kind.Symlink => {
-                        validate_symlink_target(header.path, header.link)?
+                        validate_symlink_target(entry_path, header.link)?
                         if me.kind != EntryKind.Symlink {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-symlink entry" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "expected non-symlink entry" }
                         }
                         if header.link != me.link_target {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "symlink target mismatch" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "symlink target mismatch" }
                         }
+                        let _ = seen_symlinks.insert(entry_path.clone())
                         verified_symlinks += 1u64
                         active_entry = .None
                     }
                     tar.Kind.Regular => {
                         if me.kind != EntryKind.File {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "expected non-file entry" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "expected non-file entry" }
                         }
                         if clean_mode != sanitize_mode(me.mode) {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "file mode mismatch" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "file mode mismatch" }
                         }
                         if header.size != me.size {
-                            fail BlootError.ManifestMismatch { path: header.path, detail: "file size header mismatch" }
+                            fail BlootError.ManifestMismatch { path: entry_path, detail: "file size header mismatch" }
                         }
                         active_hasher.reset()
                         active_bytes = 0u64
                         active_entry = .Some(me)
                     }
                     tar.Kind.Hardlink => {
-                        fail BlootError.UnsupportedEntry { path: header.path, kind: "hardlink" }
+                        fail BlootError.UnsupportedEntry { path: entry_path, kind: "hardlink" }
                     }
                 }
             }
@@ -136,6 +139,7 @@ pub fn verify_tar_zst_against_manifest(
         expected.insert(me.path.clone(), me.clone())
     }
     let seen = Set.new<str>()
+    let seen_symlinks = Set.new<str>()
 
     let cap = effective_decode_cap(manifest_tar_cap(manifest), max_uncompressed_bytes)
     let dec_opts = std.compress.zstd.DecodeOptions {
@@ -144,7 +148,7 @@ pub fn verify_tar_zst_against_manifest(
         reject_large_window: true
     }
     let dec = std.compress.zstd.Decoder.with_options(dec_opts)
-    let reader = tar.Reader.with_options(tar.Options.extract())
+    let reader = tar.Reader.with_options(tar.Options.raw())
     let in_fd = std.sys.Fs.open(tar_zst_path, std.sys.OpenHow.ReadNonBlockNoFollow) catch {
         e => fail BlootError.Io { err: e }
     }
@@ -203,6 +207,7 @@ pub fn verify_tar_zst_against_manifest(
                     mut reader,
                     expected,
                     mut seen,
+                    mut seen_symlinks,
                     mut active_entry,
                     mut active_hasher,
                     mut active_bytes,
@@ -247,6 +252,7 @@ pub fn verify_tar_zst_against_manifest(
             mut reader,
             expected,
             mut seen,
+            mut seen_symlinks,
             mut active_entry,
             mut active_hasher,
             mut active_bytes,

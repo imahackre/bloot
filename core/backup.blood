@@ -231,7 +231,7 @@ priv fn pack_scanned_entries(
     let out_fd = std.sys.Fs.open(stage_path, std.sys.OpenHow.ReadWriteCreateTrunc) catch {
         e => fail BlootError.Io { err: e }
     }
-    let writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.standard())
+    let writer = tar.Writer.for_format(tar.Format.Pax, tar.Options.raw())
     let enc_opts = std.compress.zstd.EncodeOptions {
         window_log: window_log.to_u64()
         checksum: true
@@ -247,6 +247,12 @@ priv fn pack_scanned_entries(
     for entry in scan.entries {
         if op_err.is_some() {
             break
+        }
+        validate_rel_path(entry.rel_path) catch {
+            e => {
+                op_err = .Some(e)
+                break
+            }
         }
         let abs_path = std.path.join(home_dir, entry.rel_path)
         match entry.kind {
@@ -284,6 +290,12 @@ priv fn pack_scanned_entries(
                 })
             }
             EntryKind.Symlink => {
+                validate_symlink_target(entry.rel_path, entry.link_target) catch {
+                    e => {
+                        op_err = .Some(e)
+                        break
+                    }
+                }
                 let hdr = tar.Header {
                     path: entry.rel_path.clone()
                     link: entry.link_target.clone()
