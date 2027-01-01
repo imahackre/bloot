@@ -41,6 +41,11 @@ pub fn grub_efi_modules() -> Vec<str> {
         "xzio",
         "zstd",
         "font",
+        "png",
+        "gfxmenu",
+        "bitmap",
+        "bitmap_scale",
+        "trig",
         "true",
     ]
 }
@@ -137,6 +142,17 @@ pub fn render_grub_cfg(entries: Vec<IsoInspection>, serial_console: bool) -> str
                 out.push("  loopback loop ($$bloot_data)$$iso_path\n")
                 out.push("  linux (loop)$kernel modules=loop,squashfs,sd-mod,usb-storage,ext4$extra_console\n")
                 out.push("  initrd (loop)$initrd\n")
+                out.push("}\n\n")
+            }
+            IsoBootProfile.NixOsLive { cfg_path, volume_id } => {
+                let vid = if volume_id.is_empty() { "NixOS" } else { sanitize_grub_label(volume_id) }
+                out.push("menuentry 'Boot $fname ($vid)' {\n")
+                out.push("  search --no-floppy --label --set=bloot_data $BLOOT_DATA_LABEL\n")
+                out.push("  set iso_path='/isos/$fname'\n")
+                out.push("  export iso_path\n")
+                out.push("  loopback loop ($$bloot_data)$$iso_path\n")
+                out.push("  set root=(loop)\n")
+                out.push("  configfile $cfg_path\n")
                 out.push("}\n\n")
             }
         }

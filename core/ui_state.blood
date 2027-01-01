@@ -797,6 +797,7 @@ pub fn iso_profile_badge_text(profile: IsoBootProfile) -> str {
         .FedoraLive { volume_id, .. } => "Fedora Live ($volume_id)"
         .ArchIso { volume_id, .. } => "Arch ISO ($volume_id)"
         .AlpineLive { .. } => "Alpine Live profile"
+        .NixOsLive { volume_id, .. } => if volume_id.is_empty() { "NixOS Live" } else { "NixOS Live ($volume_id)" }
     }
 }
 

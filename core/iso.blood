@@ -7,6 +7,7 @@ pub enum IsoBootProfile {
     FedoraLive { kernel: str, initrd: str, volume_id: str }
     ArchIso { kernel: str, initrd: str, volume_id: str }
     AlpineLive { kernel: str, initrd: str, modloop: str }
+    NixOsLive { cfg_path: str, volume_id: str }
 }
 
 @derive(Eq, Show)
@@ -186,9 +187,31 @@ pub fn detect_iso_profile(iso_name: str, paths: Vec<str>, volume_id: str) -> Iso
         }
     }
 
+    // Priority 6: NixOS live/installer ISO (/EFI/BOOT/grub.cfg with built-in findiso=${iso_path})
+    if path_set.contains("/nix-store.squashfs") || path_set.contains("/EFI/nixos-installer-image") {
+        if path_set.contains("/EFI/BOOT/grub.cfg") {
+            return IsoBootProfile.NixOsLive {
+                cfg_path: "/EFI/BOOT/grub.cfg"
+                volume_id: volume_id.clone()
+            }
+        }
+        if path_set.contains("/EFI/boot/grub.cfg") {
+            return IsoBootProfile.NixOsLive {
+                cfg_path: "/EFI/boot/grub.cfg"
+                volume_id: volume_id.clone()
+            }
+        }
+        if path_set.contains("/boot/grub/grub.cfg") {
+            return IsoBootProfile.NixOsLive {
+                cfg_path: "/boot/grub/grub.cfg"
+                volume_id: volume_id.clone()
+            }
+        }
+    }
+
     fail BlootError.UnsupportedIso {
         path: iso_name.clone()
-        reason: "no loopback.cfg or recognized distro layout (Ubuntu/Pop!_OS, Fedora, Arch, Alpine)"
+        reason: "no loopback.cfg or recognized distro layout (Ubuntu/Pop!_OS, Fedora, Arch, Alpine, NixOS)"
     }
 }
 

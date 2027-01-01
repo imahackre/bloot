@@ -87,6 +87,25 @@ test "iso_profile detects loopback ubuntu popos fedora arch alpine and refuses u
     assert serial_cfg.contains("console=ttyS0,115200")
     assert serial_cfg.contains("modules=loop,squashfs,sd-mod,usb-storage,ext4")
 
+    // 7b. NixOS live/installer ISO (/EFI/BOOT/grub.cfg and lowercase /EFI/boot/grub.cfg)
+    let p_nix = detect_iso_profile("nixos-minimal-26.11-x86_64-linux.iso", [
+        "/nix-store.squashfs",
+        "/EFI/nixos-installer-image",
+        "/EFI/BOOT/grub.cfg",
+    ], "nixos-minimal-26.11-x86_64")?
+    assert p_nix == IsoBootProfile.NixOsLive {
+        cfg_path: "/EFI/BOOT/grub.cfg"
+        volume_id: "nixos-minimal-26.11-x86_64"
+    }
+    let p_nix_lower = detect_iso_profile("nixos-minimal.iso", [
+        "/nix-store.squashfs",
+        "/EFI/boot/grub.cfg",
+    ], "NIXOS_ISO")?
+    assert p_nix_lower == IsoBootProfile.NixOsLive {
+        cfg_path: "/EFI/boot/grub.cfg"
+        volume_id: "NIXOS_ISO"
+    }
+
     // 8. Unsupported random ISO fails explicitly
     let bad = try detect_iso_profile("mystery.iso", ["/README.txt", "/data/blob.bin"], "MYSTERY")
     let is_unsup = match bad {
@@ -185,22 +204,42 @@ test "iso_grub real xorriso inspection add-iso and grub-script-check" {
         let arch_iso = tmp.join("archlinux.iso")?
         make_synthetic_iso(s_arch, arch_iso, "ARCH_202612")?
 
+        let s_nix = tmp.join("stage_nixos")?
+        std.sys.Fs.make_dir_all(std.path.join(s_nix, "EFI/BOOT"))?
+        std.sys.write_text(std.path.join(s_nix, "nix-store.squashfs"), "sq")?
+        std.sys.write_text(std.path.join(s_nix, "EFI/nixos-installer-image"), "marker")?
+        std.sys.write_text(std.path.join(s_nix, "EFI/BOOT/grub.cfg"), "menuentry 'NixOS' { echo ok }\n")?
+        let nix_iso = tmp.join("nixos-minimal-26.11-x86_64-linux.iso")?
+        make_synthetic_iso(s_nix, nix_iso, "nixos-minimal-26.11-x86_64")?
+
         let _ = run_add_iso(AddIsoOptions {
             iso_path: pop_iso
             efi_mount: efi_mnt.clone()
             data_mount: data_mnt.clone()
         })?
-        let rep3 = run_add_iso(AddIsoOptions {
+        let _ = run_add_iso(AddIsoOptions {
             iso_path: arch_iso
             efi_mount: efi_mnt.clone()
             data_mount: data_mnt.clone()
         })?
-        assert rep3.iso_count == 3u64
-        let cfg = std.sys.Fs.read_text(rep3.grub_cfg_path)?
+        let rep4 = run_add_iso(AddIsoOptions {
+            iso_path: nix_iso
+            efi_mount: efi_mnt.clone()
+            data_mount: data_mnt.clone()
+        })?
+        assert rep4.iso_count == 4u64
+        assert rep4.profile == IsoBootProfile.NixOsLive {
+            cfg_path: "/EFI/BOOT/grub.cfg"
+            volume_id: "nixos-minimal-26.11-x86_64"
+        }
+        let cfg = std.sys.Fs.read_text(rep4.grub_cfg_path)?
         assert cfg.contains("ubuntu-loop.iso")
         assert cfg.contains("pop-os-24.04.iso")
         assert cfg.contains("archlinux.iso")
         assert cfg.contains("archisolabel=ARCH_202612")
-        check_grub_script(rep3.grub_cfg_path)?
+        assert cfg.contains("nixos-minimal-26.11-x86_64-linux.iso")
+        assert cfg.contains("export iso_path")
+        assert cfg.contains("configfile /EFI/BOOT/grub.cfg")
+        check_grub_script(rep4.grub_cfg_path)?
     }
 }
