@@ -1478,6 +1478,24 @@ pub fn build_config_from_state(st: AppState) -> BlootConfig {
     cfg
 }
 
+pub fn apply_config_to_state(mut st: AppState, cfg: BlootConfig) {
+    st.cipher = cfg.cipher
+    let inc: Vec<str> = []
+    for p in cfg.include {
+        inc.push(p.clone())
+    }
+    let exc: Vec<str> = []
+    for p in cfg.exclude {
+        exc.push(p.clone())
+    }
+    st.include_paths = inc
+    st.exclude_patterns = exc
+    st.backup_done = false
+    clear_scan_results(mut st)
+    st.scan_fresh = st.include_paths.is_empty()
+    invalidate_verify(mut st)
+}
+
 priv fn run_live_scan_into_state(mut st: AppState) needs { std.sys.Fs } {
     if st.include_paths.is_empty() {
         clear_scan_results(mut st)

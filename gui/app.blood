@@ -1414,9 +1414,8 @@ priv fn draw_files_picker_sheet(st: GuiState, compact: bool, scale: f32, pal: Bl
                         }, pal) { move next => .Core { msg: .SetExcludeInput { text: move next } } }
                         bloot_button(mut v, "add_exc", "Add", BtnSpec { variant: .Secondary, compact: true, icon: .Some(.Plus), scale: scale }, pal, .Core { msg: .AddExcludePattern })
                     }
-                    let exc_lim = if app.exclude_patterns.len() < 12u64 { app.exclude_patterns.len() } else { 12u64 }
                     let it_st = v.style(ui.Style { font: mono_font(font_pt(11.5, scale), FACE_MONO_REG), color: .Some(pal.text) })
-                    for i in 0u64..exc_lim {
+                    for i in 0u64..app.exclude_patterns.len() {
                         let pat = app.exclude_patterns[i]
                         v.row("exc_${i}", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
                             v.text_box("p", bloot_core.truncate_middle(pat, 44u64), .Fill, .Hug, it_st)

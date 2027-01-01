@@ -316,3 +316,28 @@ test "ui_state: detects non-bloot Pop_OS + writable USB as unformatted and lists
     assert(!st.usb_prepared)
     assert(!st.restore_usb_detected)
 }
+
+test "apply_config_to_state populates include exclude cipher and resets stale state" {
+    let raw = "version = 1\n[backup]\ncipher = \"age\"\ninclude = [\"second-brain\", \".blood\"]\nexclude = [\".venv\", \"node_modules\"]\n"
+    let cfg = parse_config(raw)?
+    let st = default_app_state("/home/sire")
+    st.backup_done = true
+    st.verified_done = true
+    st.scan_fresh = true
+
+    apply_config_to_state(mut st, cfg)
+    assert(st.cipher == CipherKind.Age)
+    assert(st.include_paths.len() == 2u64)
+    assert(st.include_paths[0u64] == "second-brain")
+    assert(st.include_paths[1u64] == ".blood")
+    assert(st.exclude_patterns.len() == 2u64)
+    assert(st.exclude_patterns[0u64] == ".venv")
+    assert(!st.backup_done)
+    assert(!st.verified_done)
+    assert(!st.scan_fresh)
+
+    let back = build_config_from_state(st)
+    assert(back.cipher == CipherKind.Age)
+    assert(back.include == ["second-brain", ".blood"])
+    assert(back.exclude == [".venv", "node_modules"])
+}

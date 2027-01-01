@@ -883,6 +883,25 @@ pub fn main() -> u8 {
             state.app.theme = .Light
         }
 
+        // Auto-load --config <path> or ~/bloot.toml when present so the GUI starts pre-populated.
+        let cfg_path = if cli_args.len() >= 2u64 && cli_args[0u64] == "--config" {
+            cli_args[1u64].clone()
+        } else {
+            let auto_cfg = std.path.join(home, "bloot.toml")
+            if (std.sys.Fs.exists(auto_cfg) ?? false) { auto_cfg } else { "" }
+        }
+        if !cfg_path.is_empty() {
+            match try bloot_core.load_config(cfg_path) {
+                .Ok(cfg) => {
+                    bloot_core.apply_config_to_state(mut state.app, cfg)
+                    state.app.notice = "Loaded ${state.app.include_paths.len()} paths from $cfg_path."
+                }
+                .Err(e) => {
+                    state.app.error_msg = "Failed to load $cfg_path: ${bloot_core.format_error_human(e)}"
+                }
+            }
+        }
+
         // Load initial folder listing synchronously (fast local dir read) and scan USB drives off-thread.
         provide { bloot_core.PosixModes, bloot_core.GpgCrypto } {
             bloot_core.execute_live_effect(mut state.app, .LoadBrowserDir)
